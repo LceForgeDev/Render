@@ -1,5 +1,5 @@
 const http = require("http");
-const WebSocket = require("ws");
+const crypto = require("crypto");
 
 const PORT = process.env.PORT || 10000;
 const MAGIC_HEADER = 0x4D435056;
@@ -39,143 +39,193 @@ function makePacket(fields) {
   return cryptPacket(buf);
 }
 
-function sendSafe(ws, data) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+// Упаковка бинарного WebSocket-фрейма (RFC 6455, opcode 0x82)
+function encodeWsBinaryFrame(payload) {
+  const len = payload.length;
+  if (len < 126) {
+    const frame = Buffer.alloc(2 + len);
+    frame[0] = 0x82;
+    frame[1] = len;
+    payload.copy(frame, 2);
+    return frame;
+  }
+  const frame = Buffer.alloc(4 + len);
+  frame[0] = 0x82;
+  frame[1] = 126;
+  frame.writeUInt16BE(len, 2);
+  payload.copy(frame, 4);
+  return frame;
+}
+
+function sendSafe(client, payloadBuf) {
+  if (client && client.socket && !client.socket.destroyed && client.socket.writable) {
     try {
-      ws.send(data);
+      client.socket.write(encodeWsBinaryFrame(payloadBuf));
     } catch (_) {}
   }
 }
-
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("MCPvP Relay Online");
-});
-
-const wss = new WebSocket.Server({ server });
 
 let nextPlayerId = 100;
 let duelQueue = [];
 const ffaClients = new Set();
 
-function cleanupClient(ws) {
-  duelQueue = duelQueue.filter((c) => c !== ws && c.readyState === WebSocket.OPEN);
-  if (ffaClients.has(ws)) {
-    ffaClients.delete(ws);
-    const leaveRaw = makePacket({ senderId: ws.playerId, type: 7, mode: 3 });
-    for (const other of ffaClients) {
-      sendSafe(other, leaveRaw);
-    }
+function cleanupClient(client) {
+  duelQueue = duelQueue.filter((c) => c !== client && c.socket && !c.socket.destroyed);
+  if (ffaClients.has(client)) {
+    ffaClients.delete(client);
+    const leaveRaw = makePacket({ senderId: client.playerId, type: 7, mode: 3 });
+    for (const other of ffaClients) sendSafe(other, leaveRaw);
   }
-  if (ws.opponent) {
-    const opp = ws.opponent;
-    ws.opponent = null;
+  if (client.opponent) {
+    const opp = client.opponent;
+    client.opponent = null;
     opp.opponent = null;
-    const leaveRaw = makePacket({ senderId: ws.playerId, type: 7, mode: 2 });
+    const leaveRaw = makePacket({ senderId: client.playerId, type: 7, mode: 2 });
     sendSafe(opp, leaveRaw);
   }
 }
 
-wss.on("connection", (ws) => {
-  ws.playerId = ++nextPlayerId;
-  ws.isAlive = true;
-  ws.opponent = null;
-  ws.mode = 0;
+function handleGamePacket(client, rawPayload) {
+  if (rawPayload.length < 16) return;
+  const dec = cryptPacket(rawPayload);
+  if (dec.readUInt32LE(0) !== MAGIC_HEADER) return;
 
-  ws.on("pong", () => {
-    ws.isAlive = true;
-  });
+  const type = dec.readUInt8(12);
+  const mode = dec.readUInt8(13);
 
-  ws.on("message", (raw) => {
-    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-    if (buf.length < 16) return;
+  dec.writeUInt32LE(client.playerId >>> 0, 4);
+  const reEncrypted = cryptPacket(dec);
 
-    const dec = cryptPacket(buf);
-    const magic = dec.readUInt32LE(0);
-    if (magic !== MAGIC_HEADER) return;
-
-    const type = dec.readUInt8(12);
-    const mode = dec.readUInt8(13);
-
-    // Перезаписываем senderId реальным ID игрока на сервере
-    dec.writeUInt32LE(ws.playerId >>> 0, 4);
-    const reEncrypted = cryptPacket(dec);
-
-    // Поиск матча (type == 10)
-    if (type === 10) {
-      if (mode === 3) {
-        // FFA Арена (карта 16)
-        ws.mode = 3;
-        ffaClients.add(ws);
-        sendSafe(
-          ws,
-          makePacket({
-            senderId: ws.playerId,
-            type: 4,
-            mode: 3,
-            mapId: 16,
-            slot: 0,
-          })
-        );
-      } else if (mode === 2) {
-        // Дуэль 1v1
-        if (ws.opponent && ws.opponent.readyState === WebSocket.OPEN) return;
-
-        duelQueue = duelQueue.filter((c) => c !== ws && c.readyState === WebSocket.OPEN);
-        if (duelQueue.length > 0) {
-          const p1 = duelQueue.shift();
-          const p2 = ws;
-          const mapId = Math.floor(Math.random() * 15) + 1;
-
-          p1.opponent = p2;
-          p2.opponent = p1;
-          p1.mode = 2;
-          p2.mode = 2;
-
-          sendSafe(p1, makePacket({ senderId: p1.playerId, type: 4, mode: 2, mapId, slot: 1 }));
-          sendSafe(p2, makePacket({ senderId: p2.playerId, type: 4, mode: 2, mapId, slot: 0 }));
-        } else {
-          duelQueue.push(ws);
-        }
+  if (type === 10) {
+    if (mode === 3) {
+      client.mode = 3;
+      ffaClients.add(client);
+      sendSafe(client, makePacket({ senderId: client.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
+    } else if (mode === 2) {
+      if (client.opponent && !client.opponent.socket.destroyed) return;
+      duelQueue = duelQueue.filter((c) => c !== client && !c.socket.destroyed);
+      if (duelQueue.length > 0) {
+        const p1 = duelQueue.shift();
+        const p2 = client;
+        const mapId = Math.floor(Math.random() * 15) + 1;
+        p1.opponent = p2;
+        p2.opponent = p1;
+        p1.mode = 2;
+        p2.mode = 2;
+        sendSafe(p1, makePacket({ senderId: p1.playerId, type: 4, mode: 2, mapId, slot: 1 }));
+        sendSafe(p2, makePacket({ senderId: p2.playerId, type: 4, mode: 2, mapId, slot: 0 }));
+      } else {
+        duelQueue.push(client);
       }
-      return;
     }
+    return;
+  }
 
-    // Выход из матча (type == 7)
-    if (type === 7) {
-      cleanupClient(ws);
-      return;
+  if (type === 7) {
+    cleanupClient(client);
+    return;
+  }
+
+  if (client.mode === 3) {
+    for (const other of ffaClients) {
+      if (other !== client) sendSafe(other, reEncrypted);
     }
+  } else if (client.mode === 2 && client.opponent) {
+    sendSafe(client.opponent, reEncrypted);
+  }
+}
 
-    // Пересылка игровых пакетов (Sync=1, Hit=2, Reset=3, Proj=5, Death=6, AdminCmd=99)
-    if (ws.mode === 3) {
-      for (const other of ffaClients) {
-        if (other !== ws) sendSafe(other, reEncrypted);
-      }
-    } else if (ws.mode === 2 && ws.opponent) {
-      sendSafe(ws.opponent, reEncrypted);
-    }
-  });
-
-  ws.on("close", () => cleanupClient(ws));
-  ws.on("error", () => cleanupClient(ws));
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("MCPvP Relay Online v2");
 });
 
-// Проверка живых соединений каждые 25 сек
-setInterval(() => {
-  for (const ws of wss.clients) {
-    if (!ws.isAlive) {
-      cleanupClient(ws);
-      ws.terminate();
-      continue;
-    }
-    ws.isAlive = false;
-    try {
-      ws.ping();
-    } catch (_) {}
+// Прямой перехват WebSocket Upgrade на уровне HTTP-сервера
+server.on("upgrade", (req, socket) => {
+  const key = req.headers["sec-websocket-key"];
+  if (!key) {
+    socket.destroy();
+    return;
   }
-}, 25000);
+
+  const acceptKey = crypto
+    .createHash("sha1")
+    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+
+  socket.write(
+    "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`
+  );
+
+  const client = {
+    playerId: ++nextPlayerId,
+    socket,
+    opponent: null,
+    mode: 0,
+    buf: Buffer.alloc(0),
+  };
+
+  socket.on("data", (chunk) => {
+    client.buf = Buffer.concat([client.buf, chunk]);
+    while (client.buf.length >= 2) {
+      const opcode = client.buf[0] & 0x0f;
+      const masked = (client.buf[1] & 0x80) !== 0;
+      let payloadLen = client.buf[1] & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (client.buf.length < 4) break;
+        payloadLen = client.buf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        socket.destroy();
+        return;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      const totalLen = offset + maskLen + payloadLen;
+      if (client.buf.length < totalLen) break;
+
+      const payload = Buffer.alloc(payloadLen);
+      if (masked) {
+        const mask = client.buf.subarray(offset, offset + 4);
+        const rawData = client.buf.subarray(offset + 4, totalLen);
+        for (let i = 0; i < payloadLen; i++) {
+          payload[i] = rawData[i] ^ mask[i & 3];
+        }
+      } else {
+        client.buf.copy(payload, 0, offset, totalLen);
+      }
+
+      client.buf = client.buf.subarray(totalLen);
+
+      if (opcode === 0x8) {
+        cleanupClient(client);
+        socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        // Pong на Ping клиента
+        const pong = Buffer.alloc(2 + payloadLen);
+        pong[0] = 0x8a;
+        pong[1] = payloadLen;
+        payload.copy(pong, 2);
+        try { socket.write(pong); } catch (_) {}
+        continue;
+      }
+      if (opcode === 0x2 || opcode === 0x1) {
+        handleGamePacket(client, payload);
+      }
+    }
+  });
+
+  socket.on("close", () => cleanupClient(client));
+  socket.on("error", () => cleanupClient(client));
+});
 
 server.listen(PORT, () => {
-  console.log(`MCPvP Relay Server listening on port ${PORT}`);
+  console.log(`MCPvP Native WS Server listening on port ${PORT}`);
 });
