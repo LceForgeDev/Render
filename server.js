@@ -1,5 +1,4 @@
 const http = require("http");
-const crypto = require("crypto");
 
 const PORT = process.env.PORT || 10000;
 const MAGIC_HEADER = 0x4D435056;
@@ -39,193 +38,150 @@ function makePacket(fields) {
   return cryptPacket(buf);
 }
 
-// Упаковка бинарного WebSocket-фрейма (RFC 6455, opcode 0x82)
-function encodeWsBinaryFrame(payload) {
-  const len = payload.length;
-  if (len < 126) {
-    const frame = Buffer.alloc(2 + len);
-    frame[0] = 0x82;
-    frame[1] = len;
-    payload.copy(frame, 2);
-    return frame;
-  }
-  const frame = Buffer.alloc(4 + len);
-  frame[0] = 0x82;
-  frame[1] = 126;
-  frame.writeUInt16BE(len, 2);
-  payload.copy(frame, 4);
-  return frame;
-}
-
-function sendSafe(client, payloadBuf) {
-  if (client && client.socket && !client.socket.destroyed && client.socket.writable) {
-    try {
-      client.socket.write(encodeWsBinaryFrame(payloadBuf));
-    } catch (_) {}
-  }
-}
-
 let nextPlayerId = 100;
+// instanceId -> { playerId, mode, opponentId, outbox: Buffer[], lastSeen: number }
+const sessions = new Map();
 let duelQueue = [];
-const ffaClients = new Set();
 
-function cleanupClient(client) {
-  duelQueue = duelQueue.filter((c) => c !== client && c.socket && !c.socket.destroyed);
-  if (ffaClients.has(client)) {
-    ffaClients.delete(client);
-    const leaveRaw = makePacket({ senderId: client.playerId, type: 7, mode: 3 });
-    for (const other of ffaClients) sendSafe(other, leaveRaw);
+function getOrCreateSession(instanceId) {
+  let s = sessions.get(instanceId);
+  if (!s) {
+    s = {
+      playerId: ++nextPlayerId,
+      instanceId,
+      mode: 0,
+      opponentId: 0,
+      outbox: [],
+      lastSeen: Date.now(),
+    };
+    sessions.set(instanceId, s);
   }
-  if (client.opponent) {
-    const opp = client.opponent;
-    client.opponent = null;
-    opp.opponent = null;
-    const leaveRaw = makePacket({ senderId: client.playerId, type: 7, mode: 2 });
-    sendSafe(opp, leaveRaw);
+  s.lastSeen = Date.now();
+  return s;
+}
+
+function pushToSession(targetId, pktBuf) {
+  for (const s of sessions.values()) {
+    if (s.playerId === targetId) {
+      if (s.outbox.length < 128) s.outbox.push(pktBuf);
+      break;
+    }
   }
 }
 
-function handleGamePacket(client, rawPayload) {
-  if (rawPayload.length < 16) return;
-  const dec = cryptPacket(rawPayload);
-  if (dec.readUInt32LE(0) !== MAGIC_HEADER) return;
-
-  const type = dec.readUInt8(12);
-  const mode = dec.readUInt8(13);
-
-  dec.writeUInt32LE(client.playerId >>> 0, 4);
-  const reEncrypted = cryptPacket(dec);
-
-  if (type === 10) {
-    if (mode === 3) {
-      client.mode = 3;
-      ffaClients.add(client);
-      sendSafe(client, makePacket({ senderId: client.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
-    } else if (mode === 2) {
-      if (client.opponent && !client.opponent.socket.destroyed) return;
-      duelQueue = duelQueue.filter((c) => c !== client && !c.socket.destroyed);
-      if (duelQueue.length > 0) {
-        const p1 = duelQueue.shift();
-        const p2 = client;
-        const mapId = Math.floor(Math.random() * 15) + 1;
-        p1.opponent = p2;
-        p2.opponent = p1;
-        p1.mode = 2;
-        p2.mode = 2;
-        sendSafe(p1, makePacket({ senderId: p1.playerId, type: 4, mode: 2, mapId, slot: 1 }));
-        sendSafe(p2, makePacket({ senderId: p2.playerId, type: 4, mode: 2, mapId, slot: 0 }));
-      } else {
-        duelQueue.push(client);
+function cleanupSession(s) {
+  duelQueue = duelQueue.filter((id) => id !== s.playerId);
+  if (s.mode === 3) {
+    const leavePkt = makePacket({ senderId: s.playerId, type: 7, mode: 3 });
+    for (const other of sessions.values()) {
+      if (other.playerId !== s.playerId && other.mode === 3) {
+        if (other.outbox.length < 128) other.outbox.push(leavePkt);
       }
     }
-    return;
-  }
-
-  if (type === 7) {
-    cleanupClient(client);
-    return;
-  }
-
-  if (client.mode === 3) {
-    for (const other of ffaClients) {
-      if (other !== client) sendSafe(other, reEncrypted);
+  } else if (s.mode === 2 && s.opponentId) {
+    pushToSession(s.opponentId, makePacket({ senderId: s.playerId, type: 7, mode: 2 }));
+    for (const other of sessions.values()) {
+      if (other.playerId === s.opponentId) other.opponentId = 0;
     }
-  } else if (client.mode === 2 && client.opponent) {
-    sendSafe(client.opponent, reEncrypted);
   }
+  sessions.delete(s.instanceId);
 }
+
+// Очистка неактивных игроков раз в 5 секунд
+setInterval(() => {
+  const now = Date.now();
+  for (const s of sessions.values()) {
+    if (now - s.lastSeen > 8000) {
+      cleanupSession(s);
+    }
+  }
+}, 5000);
 
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("MCPvP Relay Online v2");
-});
-
-// Прямой перехват WebSocket Upgrade на уровне HTTP-сервера
-server.on("upgrade", (req, socket) => {
-  const key = req.headers["sec-websocket-key"];
-  if (!key) {
-    socket.destroy();
+  if (req.method !== "POST" || req.url !== "/sync") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("MCPvP Relay Online v3 (HTTPS FastSync)");
     return;
   }
 
-  const acceptKey = crypto
-    .createHash("sha1")
-    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-    .digest("base64");
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    const body = Buffer.concat(chunks);
+    let currentSession = null;
 
-  socket.write(
-    "HTTP/1.1 101 Switching Protocols\r\n" +
-    "Upgrade: websocket\r\n" +
-    "Connection: Upgrade\r\n" +
-    `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`
-  );
+    for (let off = 0; off + PACKET_SIZE <= body.length; off += PACKET_SIZE) {
+      const slice = body.subarray(off, off + PACKET_SIZE);
+      const dec = cryptPacket(slice);
+      if (dec.readUInt32LE(0) !== MAGIC_HEADER) continue;
 
-  const client = {
-    playerId: ++nextPlayerId,
-    socket,
-    opponent: null,
-    mode: 0,
-    buf: Buffer.alloc(0),
-  };
+      const instanceId = dec.readUInt32LE(8) || 1;
+      const type = dec.readUInt8(12);
+      const mode = dec.readUInt8(13);
 
-  socket.on("data", (chunk) => {
-    client.buf = Buffer.concat([client.buf, chunk]);
-    while (client.buf.length >= 2) {
-      const opcode = client.buf[0] & 0x0f;
-      const masked = (client.buf[1] & 0x80) !== 0;
-      let payloadLen = client.buf[1] & 0x7f;
-      let offset = 2;
+      const s = getOrCreateSession(instanceId);
+      currentSession = s;
 
-      if (payloadLen === 126) {
-        if (client.buf.length < 4) break;
-        payloadLen = client.buf.readUInt16BE(2);
-        offset = 4;
-      } else if (payloadLen === 127) {
-        socket.destroy();
-        return;
-      }
+      dec.writeUInt32LE(s.playerId >>> 0, 4);
+      const reEncrypted = cryptPacket(dec);
 
-      const maskLen = masked ? 4 : 0;
-      const totalLen = offset + maskLen + payloadLen;
-      if (client.buf.length < totalLen) break;
-
-      const payload = Buffer.alloc(payloadLen);
-      if (masked) {
-        const mask = client.buf.subarray(offset, offset + 4);
-        const rawData = client.buf.subarray(offset + 4, totalLen);
-        for (let i = 0; i < payloadLen; i++) {
-          payload[i] = rawData[i] ^ mask[i & 3];
+      if (type === 10) {
+        if (mode === 3) {
+          s.mode = 3;
+          s.opponentId = 0;
+          s.outbox.push(makePacket({ senderId: s.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
+        } else if (mode === 2) {
+          if (s.opponentId) continue;
+          duelQueue = duelQueue.filter((id) => id !== s.playerId && [...sessions.values()].some((x) => x.playerId === id));
+          if (duelQueue.length > 0) {
+            const oppPid = duelQueue.shift();
+            let oppSession = null;
+            for (const x of sessions.values()) {
+              if (x.playerId === oppPid) { oppSession = x; break; }
+            }
+            if (oppSession) {
+              const mapId = Math.floor(Math.random() * 15) + 1;
+              s.mode = 2;
+              oppSession.mode = 2;
+              s.opponentId = oppSession.playerId;
+              oppSession.opponentId = s.playerId;
+              oppSession.outbox.push(makePacket({ senderId: oppSession.playerId, type: 4, mode: 2, mapId, slot: 1 }));
+              s.outbox.push(makePacket({ senderId: s.playerId, type: 4, mode: 2, mapId, slot: 0 }));
+            } else {
+              duelQueue.push(s.playerId);
+            }
+          } else {
+            duelQueue.push(s.playerId);
+          }
         }
+      } else if (type === 7) {
+        cleanupSession(s);
       } else {
-        client.buf.copy(payload, 0, offset, totalLen);
-      }
-
-      client.buf = client.buf.subarray(totalLen);
-
-      if (opcode === 0x8) {
-        cleanupClient(client);
-        socket.end();
-        return;
-      }
-      if (opcode === 0x9) {
-        // Pong на Ping клиента
-        const pong = Buffer.alloc(2 + payloadLen);
-        pong[0] = 0x8a;
-        pong[1] = payloadLen;
-        payload.copy(pong, 2);
-        try { socket.write(pong); } catch (_) {}
-        continue;
-      }
-      if (opcode === 0x2 || opcode === 0x1) {
-        handleGamePacket(client, payload);
+        if (s.mode === 3) {
+          for (const other of sessions.values()) {
+            if (other.playerId !== s.playerId && other.mode === 3) {
+              if (other.outbox.length < 128) other.outbox.push(reEncrypted);
+            }
+          }
+        } else if (s.mode === 2 && s.opponentId) {
+          pushToSession(s.opponentId, reEncrypted);
+        }
       }
     }
-  });
 
-  socket.on("close", () => cleanupClient(client));
-  socket.on("error", () => cleanupClient(client));
+    const outPayload = currentSession && currentSession.outbox.length > 0
+      ? Buffer.concat(currentSession.outbox.splice(0, currentSession.outbox.length))
+      : Buffer.alloc(0);
+
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": outPayload.length,
+      "Connection": "keep-alive",
+    });
+    res.end(outPayload);
+  });
 });
 
 server.listen(PORT, () => {
-  console.log(`MCPvP Native WS Server listening on port ${PORT}`);
+  console.log(`MCPvP FastSync Server listening on port ${PORT}`);
 });
