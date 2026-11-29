@@ -38,36 +38,15 @@ function makePacket(fields) {
   return cryptPacket(buf);
 }
 
-function concatUint8Arrays(arrays) {
-  let totalLength = 0;
-  for (const arr of arrays) totalLength += arr.length;
-  const result = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const arr of arrays) {
-    result.set(arr, offset);
-    offset += arr.length;
-  }
-  return result;
-}
-
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.nextPlayerId = 100;
-    this.sessions = new Map();
+    this.sessions = new Map(); // instanceId -> session
     this.duelQueue = [];
   }
 
-  pruneInactive() {
-    const now = Date.now();
-    for (const s of this.sessions.values()) {
-      if (now - s.lastSeen > 8000) {
-        this.cleanupSession(s);
-      }
-    }
-  }
-
-  getOrCreateSession(instanceId) {
+  getOrCreateSession(instanceId, ws = null) {
     let s = this.sessions.get(instanceId);
     if (!s) {
       s = {
@@ -75,35 +54,45 @@ export class GameRoom extends DurableObject {
         instanceId,
         mode: 0,
         opponentId: 0,
-        outbox: [],
+        ws,
         lastSeen: Date.now(),
       };
       this.sessions.set(instanceId, s);
     }
+    if (ws) s.ws = ws;
     s.lastSeen = Date.now();
     return s;
   }
 
-  pushToSession(targetId, pktBuf) {
+  sendToSession(s, pktBuf) {
+    if (s && s.ws && s.ws.readyState === 1) {
+      try {
+        s.ws.send(pktBuf);
+      } catch {}
+    }
+  }
+
+  sendToPlayerId(targetId, pktBuf) {
     for (const s of this.sessions.values()) {
       if (s.playerId === targetId) {
-        if (s.outbox.length < 128) s.outbox.push(pktBuf);
+        this.sendToSession(s, pktBuf);
         break;
       }
     }
   }
 
   cleanupSession(s) {
+    if (!s) return;
     this.duelQueue = this.duelQueue.filter((id) => id !== s.playerId);
     if (s.mode === 3) {
       const leavePkt = makePacket({ senderId: s.playerId, type: 7, mode: 3 });
       for (const other of this.sessions.values()) {
         if (other.playerId !== s.playerId && other.mode === 3) {
-          if (other.outbox.length < 128) other.outbox.push(leavePkt);
+          this.sendToSession(other, leavePkt);
         }
       }
     } else if (s.mode === 2 && s.opponentId) {
-      this.pushToSession(s.opponentId, makePacket({ senderId: s.playerId, type: 7, mode: 2 }));
+      this.sendToPlayerId(s.opponentId, makePacket({ senderId: s.playerId, type: 7, mode: 2 }));
       for (const other of this.sessions.values()) {
         if (other.playerId === s.opponentId) other.opponentId = 0;
       }
@@ -111,21 +100,8 @@ export class GameRoom extends DurableObject {
     this.sessions.delete(s.instanceId);
   }
 
-  async fetch(request) {
-    const url = new URL(request.url);
-    if (request.method !== "POST" || url.pathname !== "/sync") {
-      return new Response("MCPvP Relay Online v3 (Cloudflare Edge FastSync)", {
-        status: 200,
-        headers: { "Content-Type": "text/plain" },
-      });
-    }
-
-    this.pruneInactive();
-
-    const rawBuf = await request.arrayBuffer();
-    const body = new Uint8Array(rawBuf);
-    let currentSession = null;
-
+  processBinaryPayload(body, ws) {
+    let boundSession = null;
     for (let off = 0; off + PACKET_SIZE <= body.length; off += PACKET_SIZE) {
       const slice = body.subarray(off, off + PACKET_SIZE);
       const dec = cryptPacket(slice);
@@ -137,8 +113,8 @@ export class GameRoom extends DurableObject {
       const type = view.getUint8(12);
       const mode = view.getUint8(13);
 
-      const s = this.getOrCreateSession(instanceId);
-      currentSession = s;
+      const s = this.getOrCreateSession(instanceId, ws);
+      boundSession = s;
 
       view.setUint32(4, s.playerId >>> 0, true);
       const reEncrypted = cryptPacket(dec);
@@ -147,20 +123,17 @@ export class GameRoom extends DurableObject {
         if (mode === 3) {
           s.mode = 3;
           s.opponentId = 0;
-          s.outbox.push(makePacket({ senderId: s.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
+          this.sendToSession(s, makePacket({ senderId: s.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
         } else if (mode === 2) {
           if (s.opponentId) continue;
           this.duelQueue = this.duelQueue.filter(
-            (id) => id !== s.playerId && [...this.sessions.values()].some((x) => x.playerId === id)
+            (id) => id !== s.playerId && [...this.sessions.values()].some((x) => x.playerId === id && x.ws && x.ws.readyState === 1)
           );
           if (this.duelQueue.length > 0) {
             const oppPid = this.duelQueue.shift();
             let oppSession = null;
             for (const x of this.sessions.values()) {
-              if (x.playerId === oppPid) {
-                oppSession = x;
-                break;
-              }
+              if (x.playerId === oppPid) { oppSession = x; break; }
             }
             if (oppSession) {
               const mapId = Math.floor(Math.random() * 15) + 1;
@@ -168,8 +141,8 @@ export class GameRoom extends DurableObject {
               oppSession.mode = 2;
               s.opponentId = oppSession.playerId;
               oppSession.opponentId = s.playerId;
-              oppSession.outbox.push(makePacket({ senderId: oppSession.playerId, type: 4, mode: 2, mapId, slot: 1 }));
-              s.outbox.push(makePacket({ senderId: s.playerId, type: 4, mode: 2, mapId, slot: 0 }));
+              this.sendToSession(oppSession, makePacket({ senderId: oppSession.playerId, type: 4, mode: 2, mapId, slot: 1 }));
+              this.sendToSession(s, makePacket({ senderId: s.playerId, type: 4, mode: 2, mapId, slot: 0 }));
             } else {
               this.duelQueue.push(s.playerId);
             }
@@ -179,38 +152,60 @@ export class GameRoom extends DurableObject {
         }
       } else if (type === 7) {
         this.cleanupSession(s);
-      } else {
+      } else if (type !== 0) {
         if (s.mode === 3) {
           for (const other of this.sessions.values()) {
             if (other.playerId !== s.playerId && other.mode === 3) {
-              if (other.outbox.length < 128) other.outbox.push(reEncrypted);
+              this.sendToSession(other, reEncrypted);
             }
           }
         } else if (s.mode === 2 && s.opponentId) {
-          this.pushToSession(s.opponentId, reEncrypted);
+          this.sendToPlayerId(s.opponentId, reEncrypted);
         }
       }
     }
+    return boundSession;
+  }
 
-    const outPayload =
-      currentSession && currentSession.outbox.length > 0
-        ? concatUint8Arrays(currentSession.outbox.splice(0, currentSession.outbox.length))
-        : new Uint8Array(0);
+  async fetch(request) {
+    const upgradeHeader = request.headers.get("Upgrade");
+    if (upgradeHeader && upgradeHeader.toLowerCase() === "websocket") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      server.accept();
 
-    return new Response(outPayload, {
+      let currentSession = null;
+
+      server.addEventListener("message", (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          const s = this.processBinaryPayload(new Uint8Array(event.data), server);
+          if (s) currentSession = s;
+        }
+      });
+
+      server.addEventListener("close", () => {
+        if (currentSession) this.cleanupSession(currentSession);
+      });
+
+      server.addEventListener("error", () => {
+        if (currentSession) this.cleanupSession(currentSession);
+      });
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return new Response("MCPvP Relay Online v4 (WebSocket UltraLowLatency)", {
       status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(outPayload.length),
-      },
+      headers: { "Content-Type": "text/plain" },
     });
   }
 }
 
 export default {
   async fetch(request, env) {
-    const id = env.GAME_ROOM.idFromName("global-eu-room");
-    const stub = env.GAME_ROOM.get(id);
+    // Привязываем комнату ближе к Европе (Франкфурт/Варшава)
+    const id = env.GAME_ROOM.idFromName("eu-frankfurt-main");
+    const stub = env.GAME_ROOM.get(id, { locationHint: "weur" });
     return stub.fetch(request);
   },
 };
