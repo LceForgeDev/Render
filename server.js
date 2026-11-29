@@ -64,13 +64,14 @@ export class GameRoom extends DurableObject {
     return s;
   }
 
-  sendToSession(s, pktBuf) {
-    if (s && s.ws && s.ws.readyState === 1) {
+    sendToSession(s, pktBuf) {
+    if (s && s.ws) {
       try {
-        s.ws.send(pktBuf);
+        s.ws.send(pktBuf.buffer);
       } catch {}
     }
   }
+
 
   sendToPlayerId(targetId, pktBuf) {
     for (const s of this.sessions.values()) {
