@@ -61,7 +61,7 @@ export class GameRoom extends DurableObject {
   pruneInactive() {
     const now = Date.now();
     for (const s of this.sessions.values()) {
-      if (now - s.lastSeen > 6000) {
+      if (now - s.lastSeen > 8000) {
         this.cleanupSession(s);
       }
     }
@@ -114,10 +114,7 @@ export class GameRoom extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     if (request.method !== "POST" || url.pathname !== "/sync") {
-      return new Response("MCPvP Relay Online v5 (Turbo HTTP/2 Multiplex)", {
-        status: 200,
-        headers: { "Content-Type": "text/plain" },
-      });
+      return new Response("MCPvP Relay Online v3.2", { status: 200 });
     }
 
     this.pruneInactive();
@@ -199,18 +196,15 @@ export class GameRoom extends DurableObject {
 
     return new Response(outPayload, {
       status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(outPayload.length),
-      },
+      headers: { "Content-Type": "application/octet-stream" },
     });
   }
 }
 
 export default {
   async fetch(request, env) {
-    const id = env.GAME_ROOM.idFromName("eu-frankfurt-v5");
-    const stub = env.GAME_ROOM.get(id, { locationHint: "weur" });
+    const id = env.GAME_ROOM.idFromName("global-eu-room");
+    const stub = env.GAME_ROOM.get(id);
     return stub.fetch(request);
   },
 };
