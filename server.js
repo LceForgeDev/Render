@@ -42,7 +42,7 @@ export class GameRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.nextPlayerId = 100;
-    this.sessions = new Map(); // instanceId -> session
+    this.sessions = new Map();
     this.duelQueue = [];
   }
 
@@ -127,13 +127,18 @@ export class GameRoom extends DurableObject {
         } else if (mode === 2) {
           if (s.opponentId) continue;
           this.duelQueue = this.duelQueue.filter(
-            (id) => id !== s.playerId && [...this.sessions.values()].some((x) => x.playerId === id && x.ws && x.ws.readyState === 1)
+            (id) =>
+              id !== s.playerId &&
+              [...this.sessions.values()].some((x) => x.playerId === id && x.ws && x.ws.readyState === 1)
           );
           if (this.duelQueue.length > 0) {
             const oppPid = this.duelQueue.shift();
             let oppSession = null;
             for (const x of this.sessions.values()) {
-              if (x.playerId === oppPid) { oppSession = x; break; }
+              if (x.playerId === oppPid) {
+                oppSession = x;
+                break;
+              }
             }
             if (oppSession) {
               const mapId = Math.floor(Math.random() * 15) + 1;
@@ -141,7 +146,10 @@ export class GameRoom extends DurableObject {
               oppSession.mode = 2;
               s.opponentId = oppSession.playerId;
               oppSession.opponentId = s.playerId;
-              this.sendToSession(oppSession, makePacket({ senderId: oppSession.playerId, type: 4, mode: 2, mapId, slot: 1 }));
+              this.sendToSession(
+                oppSession,
+                makePacket({ senderId: oppSession.playerId, type: 4, mode: 2, mapId, slot: 1 })
+              );
               this.sendToSession(s, makePacket({ senderId: s.playerId, type: 4, mode: 2, mapId, slot: 0 }));
             } else {
               this.duelQueue.push(s.playerId);
@@ -176,7 +184,7 @@ export class GameRoom extends DurableObject {
 
       let currentSession = null;
 
-            server.addEventListener("message", (event) => {
+      server.addEventListener("message", (event) => {
         const data = event.data;
         let bytes = null;
         if (data instanceof ArrayBuffer) {
@@ -190,7 +198,6 @@ export class GameRoom extends DurableObject {
         }
       });
 
-
       server.addEventListener("close", () => {
         if (currentSession) this.cleanupSession(currentSession);
       });
@@ -202,7 +209,7 @@ export class GameRoom extends DurableObject {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return new Response("MCPvP Relay Online v4 (WebSocket UltraLowLatency)", {
+    return new Response("MCPvP Relay Online v4.1 (WebSocket UltraLowLatency)", {
       status: 200,
       headers: { "Content-Type": "text/plain" },
     });
@@ -211,7 +218,6 @@ export class GameRoom extends DurableObject {
 
 export default {
   async fetch(request, env) {
-    // Привязываем комнату ближе к Европе (Франкфурт/Варшава)
     const id = env.GAME_ROOM.idFromName("eu-frankfurt-main");
     const stub = env.GAME_ROOM.get(id, { locationHint: "weur" });
     return stub.fetch(request);
