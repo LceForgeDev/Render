@@ -1,11 +1,10 @@
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
-// server.js
 import { DurableObject } from "cloudflare:workers";
 
-var MAGIC_HEADER = 1296257110; // 0x4D435056 ("MCPV")
-var CIPHER_KEY = 167;          // 0xA7
+var MAGIC_HEADER = 1296257110; // "MCPV"
+var CIPHER_KEY = 167;
 var PACKET_SIZE = 51;
 
 function cryptPacket(buf) {
@@ -47,27 +46,30 @@ __name(makePacket, "makePacket");
 var GameRoom = class extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.sessions = new Map();
   }
 
   getMeta(ws) {
-    let meta = null;
-    try {
-      meta = ws.deserializeAttachment();
-    } catch {}
+    let meta = this.sessions.get(ws);
+    if (!meta) {
+      try {
+        meta = ws.deserializeAttachment();
+      } catch {}
+    }
     if (!meta) {
       meta = {
         playerId: Math.floor(Math.random() * 900000) + 100,
-        instanceId: 0,
         mode: 0,
         opponentId: 0,
         searchingDuel: false
       };
-      ws.serializeAttachment(meta);
     }
+    this.sessions.set(ws, meta);
     return meta;
   }
 
   setMeta(ws, meta) {
+    this.sessions.set(ws, meta);
     try {
       ws.serializeAttachment(meta);
     } catch {}
@@ -107,6 +109,7 @@ var GameRoom = class extends DurableObject {
     meta.opponentId = 0;
     meta.searchingDuel = false;
     this.setMeta(ws, meta);
+    this.sessions.delete(ws);
   }
 
   async webSocketMessage(ws, message) {
@@ -128,52 +131,18 @@ var GameRoom = class extends DurableObject {
 
       if (view.getUint32(0, true) !== MAGIC_HEADER) continue;
 
-      const instanceId = view.getUint32(8, true) || 1;
       const type = view.getUint8(12);
       const mode = view.getUint8(13);
 
-      // Восстановление сессии при переподключении того же окна игры
-      if (!meta.instanceId && instanceId) {
-        meta.instanceId = instanceId;
-        for (const other of sockets) {
-          if (other !== ws) {
-            const om = this.getMeta(other);
-            if (om.instanceId === instanceId && om.mode !== 0) {
-              meta.playerId = om.playerId;
-              meta.mode = om.mode;
-              meta.opponentId = om.opponentId;
-              break;
-            }
-          }
-        }
-        this.setMeta(ws, meta);
-      }
-
-      // Автовосстановление комнаты, если игрок уже в бою, но meta.mode сбросился
-      if (meta.mode === 0 && (mode === 2 || mode === 3) && (type === 1 || type === 2 || type === 5 || type === 6)) {
+      if (meta.mode === 0 && (mode === 2 || mode === 3) && type !== 10 && type !== 7) {
         meta.mode = mode;
-        if (mode === 2 && !meta.opponentId) {
-          for (const other of sockets) {
-            if (other !== ws) {
-              const om = this.getMeta(other);
-              if (om.mode === 2 && (om.opponentId === meta.playerId || !om.opponentId)) {
-                meta.opponentId = om.playerId;
-                om.opponentId = meta.playerId;
-                this.setMeta(other, om);
-                break;
-              }
-            }
-          }
-        }
         this.setMeta(ws, meta);
       }
 
-      // Подставляем серверный playerId отправителя
       view.setUint32(4, meta.playerId >>> 0, true);
       const reEncrypted = cryptPacket(dec);
 
       if (type === 10) {
-        // Вход в очередь поиска матча
         if (mode === 3) {
           meta.mode = 3;
           meta.opponentId = 0;
@@ -217,12 +186,14 @@ var GameRoom = class extends DurableObject {
       } else if (type === 7) {
         this.cleanupSocket(ws);
       } else if (type !== 0) {
-        // Ретрансляция игровых пакетов (Sync, Hit, RoundReset, Projectile, Death, Admin)
         const targetMode = meta.mode || mode;
         if (targetMode === 3) {
           for (const other of sockets) {
-            if (other !== ws && this.getMeta(other).mode === 3) {
-              this.sendBin(other, reEncrypted);
+            if (other !== ws) {
+              const om = this.getMeta(other);
+              if (om.mode === 3) {
+                this.sendBin(other, reEncrypted);
+              }
             }
           }
         } else if (targetMode === 2) {
@@ -255,14 +226,14 @@ var GameRoom = class extends DurableObject {
       this.getMeta(server);
       return new Response(null, { status: 101, webSocket: client });
     }
-    return new Response("MCPvP Relay Online v10 (AutoRecover WS)", { status: 200 });
+    return new Response("MCPvP Relay Online v12 (MemorySessions)", { status: 200 });
   }
 };
 __name(GameRoom, "GameRoom");
 
 var server_default = {
   async fetch(request, env) {
-    const id = env.GAME_ROOM.idFromName("eu-main-ws-v10");
+    const id = env.GAME_ROOM.idFromName("eu-main-ws-v12");
     const stub = env.GAME_ROOM.get(id);
     return stub.fetch(request);
   }
