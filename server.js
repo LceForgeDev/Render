@@ -51,6 +51,7 @@ export class GameRoom extends DurableObject {
     if (!meta) {
       meta = {
         playerId: Math.floor(Math.random() * 900000) + 100,
+        instanceId: 0,
         mode: 0,
         opponentId: 0,
         searchingDuel: false,
@@ -115,10 +116,47 @@ export class GameRoom extends DurableObject {
 
       if (view.getUint32(0, true) !== MAGIC_HEADER) continue;
 
+      const instanceId = view.getUint32(8, true) || 1;
       const type = view.getUint8(12);
       const mode = view.getUint8(13);
 
-      // Подставляем реальный playerId отправителя
+      // Если клиент переподключился с тем же instanceId — восстанавливаем его активный бой
+      if (!meta.instanceId && instanceId) {
+        meta.instanceId = instanceId;
+        const sockets = this.ctx.getWebSockets();
+        for (const other of sockets) {
+          if (other !== ws) {
+            const om = this.getMeta(other);
+            if (om.instanceId === instanceId && om.mode !== 0) {
+              meta.playerId = om.playerId;
+              meta.mode = om.mode;
+              meta.opponentId = om.opponentId;
+              break;
+            }
+          }
+        }
+        this.setMeta(ws, meta);
+      }
+
+      // Автоматически восстанавливаем режим (Duel / FFA), если пакет координат пришёл после реконнекта
+      if (meta.mode === 0 && (mode === 2 || mode === 3) && type === 1) {
+        meta.mode = mode;
+        if (mode === 2 && !meta.opponentId) {
+          for (const other of this.ctx.getWebSockets()) {
+            if (other !== ws) {
+              const om = this.getMeta(other);
+              if (om.mode === 2 && (om.opponentId === meta.playerId || !om.opponentId)) {
+                meta.opponentId = om.playerId;
+                om.opponentId = meta.playerId;
+                this.setMeta(other, om);
+                break;
+              }
+            }
+          }
+        }
+        this.setMeta(ws, meta);
+      }
+
       view.setUint32(4, meta.playerId >>> 0, true);
       const reEncrypted = cryptPacket(dec);
 
@@ -203,13 +241,13 @@ export class GameRoom extends DurableObject {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return new Response("MCPvP Relay Online v8 (Attachment WS)", { status: 200 });
+    return new Response("MCPvP Relay Online v9 (AutoRecover WS)", { status: 200 });
   }
 }
 
 export default {
   async fetch(request, env) {
-    const id = env.GAME_ROOM.idFromName("eu-main-ws-v8");
+    const id = env.GAME_ROOM.idFromName("eu-main-ws-v9");
     const stub = env.GAME_ROOM.get(id);
     return stub.fetch(request);
   },
