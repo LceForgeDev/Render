@@ -176,12 +176,20 @@ export class GameRoom extends DurableObject {
 
       let currentSession = null;
 
-      server.addEventListener("message", (event) => {
-        if (event.data instanceof ArrayBuffer) {
-          const s = this.processBinaryPayload(new Uint8Array(event.data), server);
+            server.addEventListener("message", (event) => {
+        const data = event.data;
+        let bytes = null;
+        if (data instanceof ArrayBuffer) {
+          bytes = new Uint8Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        }
+        if (bytes) {
+          const s = this.processBinaryPayload(bytes, server);
           if (s) currentSession = s;
         }
       });
+
 
       server.addEventListener("close", () => {
         if (currentSession) this.cleanupSession(currentSession);
