@@ -41,70 +41,63 @@ function makePacket(fields) {
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.nextPlayerId = 100;
-    this.sessions = new Map(); // instanceId -> { playerId, instanceId, mode, opponentId, ws }
-    this.duelQueue = [];
   }
 
-  getOrCreateSession(instanceId, ws) {
-    let s = this.sessions.get(instanceId);
-    if (!s) {
-      s = {
-        playerId: ++this.nextPlayerId,
-        instanceId,
+  getMeta(ws) {
+    let meta = null;
+    try {
+      meta = ws.deserializeAttachment();
+    } catch {}
+    if (!meta) {
+      meta = {
+        playerId: Math.floor(Math.random() * 900000) + 100,
         mode: 0,
         opponentId: 0,
-        ws,
+        searchingDuel: false,
       };
-      this.sessions.set(instanceId, s);
+      ws.serializeAttachment(meta);
     }
-    if (ws) s.ws = ws;
-    return s;
+    return meta;
   }
 
-  sendBin(s, pktBuf) {
-    if (s && s.ws) {
-      try {
-        s.ws.send(pktBuf);
-      } catch {}
-    }
+  setMeta(ws, meta) {
+    try {
+      ws.serializeAttachment(meta);
+    } catch {}
   }
 
-  sendToId(targetId, pktBuf) {
-    for (const s of this.sessions.values()) {
-      if (s.playerId === targetId) {
-        this.sendBin(s, pktBuf);
-        break;
-      }
-    }
+  sendBin(ws, pktBuf) {
+    try {
+      ws.send(pktBuf);
+    } catch {}
   }
 
-  cleanupByWs(ws) {
-    for (const s of this.sessions.values()) {
-      if (s.ws === ws) {
-        this.cleanupSession(s);
-        break;
-      }
-    }
-  }
-
-  cleanupSession(s) {
-    if (!s) return;
-    this.duelQueue = this.duelQueue.filter((id) => id !== s.playerId);
-    if (s.mode === 3) {
-      const leavePkt = makePacket({ senderId: s.playerId, type: 7, mode: 3 });
-      for (const other of this.sessions.values()) {
-        if (other.playerId !== s.playerId && other.mode === 3) {
+  cleanupSocket(ws) {
+    const meta = this.getMeta(ws);
+    const sockets = this.ctx.getWebSockets();
+    if (meta.mode === 3) {
+      const leavePkt = makePacket({ senderId: meta.playerId, type: 7, mode: 3 });
+      for (const other of sockets) {
+        if (other !== ws && this.getMeta(other).mode === 3) {
           this.sendBin(other, leavePkt);
         }
       }
-    } else if (s.mode === 2 && s.opponentId) {
-      this.sendToId(s.opponentId, makePacket({ senderId: s.playerId, type: 7, mode: 2 }));
-      for (const other of this.sessions.values()) {
-        if (other.playerId === s.opponentId) other.opponentId = 0;
+    } else if (meta.mode === 2 && meta.opponentId) {
+      const leavePkt = makePacket({ senderId: meta.playerId, type: 7, mode: 2 });
+      for (const other of sockets) {
+        const om = this.getMeta(other);
+        if (om.playerId === meta.opponentId) {
+          this.sendBin(other, leavePkt);
+          om.opponentId = 0;
+          om.mode = 0;
+          this.setMeta(other, om);
+        }
       }
     }
-    this.sessions.delete(s.instanceId);
+    meta.mode = 0;
+    meta.opponentId = 0;
+    meta.searchingDuel = false;
+    this.setMeta(ws, meta);
   }
 
   async webSocketMessage(ws, message) {
@@ -113,6 +106,8 @@ export class GameRoom extends DurableObject {
     else if (ArrayBuffer.isView(message)) bytes = new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
     if (!bytes) return;
 
+    const meta = this.getMeta(ws);
+
     for (let off = 0; off + PACKET_SIZE <= bytes.length; off += PACKET_SIZE) {
       const slice = bytes.subarray(off, off + PACKET_SIZE);
       const dec = cryptPacket(slice);
@@ -120,68 +115,83 @@ export class GameRoom extends DurableObject {
 
       if (view.getUint32(0, true) !== MAGIC_HEADER) continue;
 
-      const instanceId = view.getUint32(8, true) || 1;
       const type = view.getUint8(12);
       const mode = view.getUint8(13);
 
-      const s = this.getOrCreateSession(instanceId, ws);
-
-      view.setUint32(4, s.playerId >>> 0, true);
+      // Подставляем реальный playerId отправителя
+      view.setUint32(4, meta.playerId >>> 0, true);
       const reEncrypted = cryptPacket(dec);
 
       if (type === 10) {
         if (mode === 3) {
-          s.mode = 3;
-          s.opponentId = 0;
-          this.sendBin(s, makePacket({ senderId: s.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
+          meta.mode = 3;
+          meta.opponentId = 0;
+          meta.searchingDuel = false;
+          this.setMeta(ws, meta);
+          this.sendBin(ws, makePacket({ senderId: meta.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
         } else if (mode === 2) {
-          if (s.opponentId) continue;
-          this.duelQueue = this.duelQueue.filter(
-            (id) => id !== s.playerId && [...this.sessions.values()].some((x) => x.playerId === id && x.ws)
-          );
-          if (this.duelQueue.length > 0) {
-            const oppPid = this.duelQueue.shift();
-            let opp = null;
-            for (const x of this.sessions.values()) {
-              if (x.playerId === oppPid) { opp = x; break; }
+          if (meta.mode === 2 && meta.opponentId) continue;
+          meta.searchingDuel = true;
+          this.setMeta(ws, meta);
+
+          const sockets = this.ctx.getWebSockets();
+          let oppWs = null;
+          let oppMeta = null;
+          for (const other of sockets) {
+            if (other === ws) continue;
+            const om = this.getMeta(other);
+            if (om.searchingDuel && !om.opponentId) {
+              oppWs = other;
+              oppMeta = om;
+              break;
             }
-            if (opp) {
-              const mapId = Math.floor(Math.random() * 15) + 1;
-              s.mode = 2;
-              opp.mode = 2;
-              s.opponentId = opp.playerId;
-              opp.opponentId = s.playerId;
-              this.sendBin(opp, makePacket({ senderId: opp.playerId, type: 4, mode: 2, mapId, slot: 1 }));
-              this.sendBin(s, makePacket({ senderId: s.playerId, type: 4, mode: 2, mapId, slot: 0 }));
-            } else {
-              this.duelQueue.push(s.playerId);
-            }
-          } else {
-            this.duelQueue.push(s.playerId);
+          }
+
+          if (oppWs && oppMeta) {
+            const mapId = Math.floor(Math.random() * 15) + 1;
+            meta.mode = 2;
+            meta.searchingDuel = false;
+            meta.opponentId = oppMeta.playerId;
+
+            oppMeta.mode = 2;
+            oppMeta.searchingDuel = false;
+            oppMeta.opponentId = meta.playerId;
+
+            this.setMeta(ws, meta);
+            this.setMeta(oppWs, oppMeta);
+
+            this.sendBin(oppWs, makePacket({ senderId: oppMeta.playerId, type: 4, mode: 2, mapId, slot: 1 }));
+            this.sendBin(ws, makePacket({ senderId: meta.playerId, type: 4, mode: 2, mapId, slot: 0 }));
           }
         }
       } else if (type === 7) {
-        this.cleanupSession(s);
+        this.cleanupSocket(ws);
       } else if (type !== 0) {
-        if (s.mode === 3) {
-          for (const other of this.sessions.values()) {
-            if (other.playerId !== s.playerId && other.mode === 3) {
+        const sockets = this.ctx.getWebSockets();
+        if (meta.mode === 3) {
+          for (const other of sockets) {
+            if (other !== ws && this.getMeta(other).mode === 3) {
               this.sendBin(other, reEncrypted);
             }
           }
-        } else if (s.mode === 2 && s.opponentId) {
-          this.sendToId(s.opponentId, reEncrypted);
+        } else if (meta.mode === 2 && meta.opponentId) {
+          for (const other of sockets) {
+            if (this.getMeta(other).playerId === meta.opponentId) {
+              this.sendBin(other, reEncrypted);
+              break;
+            }
+          }
         }
       }
     }
   }
 
   async webSocketClose(ws) {
-    this.cleanupByWs(ws);
+    this.cleanupSocket(ws);
   }
 
   async webSocketError(ws) {
-    this.cleanupByWs(ws);
+    this.cleanupSocket(ws);
   }
 
   async fetch(request) {
@@ -189,16 +199,17 @@ export class GameRoom extends DurableObject {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
+      this.getMeta(server);
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return new Response("MCPvP Relay Online v7 (Hibernation WS)", { status: 200 });
+    return new Response("MCPvP Relay Online v8 (Attachment WS)", { status: 200 });
   }
 }
 
 export default {
   async fetch(request, env) {
-    const id = env.GAME_ROOM.idFromName("eu-main-ws-v7");
+    const id = env.GAME_ROOM.idFromName("eu-main-ws-v8");
     const stub = env.GAME_ROOM.get(id);
     return stub.fetch(request);
   },
