@@ -42,7 +42,7 @@ export class GameRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.nextPlayerId = 100;
-    this.sessions = new Map();
+    this.sessions = new Map(); // instanceId -> { playerId, instanceId, mode, opponentId, ws }
     this.duelQueue = [];
   }
 
@@ -65,7 +65,7 @@ export class GameRoom extends DurableObject {
   sendBin(s, pktBuf) {
     if (s && s.ws) {
       try {
-        s.ws.send(pktBuf.buffer.slice(pktBuf.byteOffset, pktBuf.byteOffset + pktBuf.byteLength));
+        s.ws.send(pktBuf);
       } catch {}
     }
   }
@@ -74,6 +74,15 @@ export class GameRoom extends DurableObject {
     for (const s of this.sessions.values()) {
       if (s.playerId === targetId) {
         this.sendBin(s, pktBuf);
+        break;
+      }
+    }
+  }
+
+  cleanupByWs(ws) {
+    for (const s of this.sessions.values()) {
+      if (s.ws === ws) {
+        this.cleanupSession(s);
         break;
       }
     }
@@ -98,10 +107,14 @@ export class GameRoom extends DurableObject {
     this.sessions.delete(s.instanceId);
   }
 
-  processBytes(body, ws) {
-    let bound = null;
-    for (let off = 0; off + PACKET_SIZE <= body.length; off += PACKET_SIZE) {
-      const slice = body.subarray(off, off + PACKET_SIZE);
+  async webSocketMessage(ws, message) {
+    let bytes = null;
+    if (message instanceof ArrayBuffer) bytes = new Uint8Array(message);
+    else if (ArrayBuffer.isView(message)) bytes = new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+    if (!bytes) return;
+
+    for (let off = 0; off + PACKET_SIZE <= bytes.length; off += PACKET_SIZE) {
+      const slice = bytes.subarray(off, off + PACKET_SIZE);
       const dec = cryptPacket(slice);
       const view = new DataView(dec.buffer, dec.byteOffset, dec.byteLength);
 
@@ -112,7 +125,6 @@ export class GameRoom extends DurableObject {
       const mode = view.getUint8(13);
 
       const s = this.getOrCreateSession(instanceId, ws);
-      bound = s;
 
       view.setUint32(4, s.playerId >>> 0, true);
       const reEncrypted = cryptPacket(dec);
@@ -162,40 +174,31 @@ export class GameRoom extends DurableObject {
         }
       }
     }
-    return bound;
+  }
+
+  async webSocketClose(ws) {
+    this.cleanupByWs(ws);
+  }
+
+  async webSocketError(ws) {
+    this.cleanupByWs(ws);
   }
 
   async fetch(request) {
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.accept();
-
-      let currentSession = null;
-      server.addEventListener("message", (event) => {
-        const d = event.data;
-        let bytes = null;
-        if (d instanceof ArrayBuffer) bytes = new Uint8Array(d);
-        else if (ArrayBuffer.isView(d)) bytes = new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-        if (bytes) {
-          const s = this.processBytes(bytes, server);
-          if (s) currentSession = s;
-        }
-      });
-
-      server.addEventListener("close", () => { if (currentSession) this.cleanupSession(currentSession); });
-      server.addEventListener("error", () => { if (currentSession) this.cleanupSession(currentSession); });
-
+      this.ctx.acceptWebSocket(server);
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return new Response("MCPvP Relay Online v6 (WS Ready)", { status: 200 });
+    return new Response("MCPvP Relay Online v7 (Hibernation WS)", { status: 200 });
   }
 }
 
 export default {
   async fetch(request, env) {
-    const id = env.GAME_ROOM.idFromName("eu-main-ws");
+    const id = env.GAME_ROOM.idFromName("eu-main-ws-v7");
     const stub = env.GAME_ROOM.get(id);
     return stub.fetch(request);
   },
