@@ -64,14 +64,14 @@ export class GameRoom extends DurableObject {
     return s;
   }
 
-    sendToSession(s, pktBuf) {
+  sendToSession(s, pktBuf) {
     if (s && s.ws) {
       try {
-        s.ws.send(pktBuf.buffer);
+        const slice = pktBuf.buffer.slice(pktBuf.byteOffset, pktBuf.byteOffset + pktBuf.byteLength);
+        s.ws.send(slice);
       } catch {}
     }
   }
-
 
   sendToPlayerId(targetId, pktBuf) {
     for (const s of this.sessions.values()) {
@@ -130,7 +130,7 @@ export class GameRoom extends DurableObject {
           this.duelQueue = this.duelQueue.filter(
             (id) =>
               id !== s.playerId &&
-              [...this.sessions.values()].some((x) => x.playerId === id && x.ws && x.ws.readyState === 1)
+              [...this.sessions.values()].some((x) => x.playerId === id && x.ws)
           );
           if (this.duelQueue.length > 0) {
             const oppPid = this.duelQueue.shift();
@@ -210,7 +210,7 @@ export class GameRoom extends DurableObject {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return new Response("MCPvP Relay Online v4.1 (WebSocket UltraLowLatency)", {
+    return new Response("MCPvP Relay Online v4.2 (WebSocket UltraLowLatency)", {
       status: 200,
       headers: { "Content-Type": "text/plain" },
     });
