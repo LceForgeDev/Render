@@ -1,12 +1,11 @@
-const http = require("http");
+import { DurableObject } from "cloudflare:workers";
 
-const PORT = process.env.PORT || 10000;
 const MAGIC_HEADER = 0x4D435056;
 const CIPHER_KEY = 0xA7;
 const PACKET_SIZE = 51;
 
 function cryptPacket(buf) {
-  const out = Buffer.from(buf);
+  const out = new Uint8Array(buf);
   let rolling = CIPHER_KEY;
   for (let i = 0; i < out.length; i++) {
     out[i] ^= rolling;
@@ -16,113 +15,132 @@ function cryptPacket(buf) {
 }
 
 function makePacket(fields) {
-  const buf = Buffer.alloc(PACKET_SIZE);
-  buf.writeUInt32LE(MAGIC_HEADER, 0);
-  buf.writeUInt32LE((fields.senderId || 0) >>> 0, 4);
-  buf.writeUInt32LE((fields.instanceId || 0) >>> 0, 8);
-  buf.writeUInt8((fields.type || 0) & 0xff, 12);
-  buf.writeUInt8((fields.mode || 0) & 0xff, 13);
-  buf.writeUInt8((fields.mapId || 1) & 0xff, 14);
-  buf.writeUInt8((fields.slot || 0) & 0xff, 15);
-  buf.writeFloatLE(fields.x || 0, 16);
-  buf.writeFloatLE(fields.y || 0, 20);
-  buf.writeFloatLE(fields.z || 0, 24);
-  buf.writeFloatLE(fields.yaw || 0, 28);
-  buf.writeFloatLE(fields.pitch || 0, 32);
-  buf.writeFloatLE(fields.hp ?? 20, 36);
-  buf.writeFloatLE(fields.absorb || 0, 40);
-  buf.writeUInt8((fields.flags || 0) & 0xff, 44);
-  buf.writeUInt8((fields.wins || 0) & 0xff, 45);
-  buf.writeFloatLE(fields.damageDealt || 0, 46);
-  buf.writeUInt8((fields.hitFlags || 0) & 0xff, 50);
+  const buf = new Uint8Array(PACKET_SIZE);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, MAGIC_HEADER, true);
+  view.setUint32(4, (fields.senderId || 0) >>> 0, true);
+  view.setUint32(8, (fields.instanceId || 0) >>> 0, true);
+  view.setUint8(12, (fields.type || 0) & 0xff);
+  view.setUint8(13, (fields.mode || 0) & 0xff);
+  view.setUint8(14, (fields.mapId || 1) & 0xff);
+  view.setUint8(15, (fields.slot || 0) & 0xff);
+  view.setFloat32(16, fields.x || 0, true);
+  view.setFloat32(20, fields.y || 0, true);
+  view.setFloat32(24, fields.z || 0, true);
+  view.setFloat32(28, fields.yaw || 0, true);
+  view.setFloat32(32, fields.pitch || 0, true);
+  view.setFloat32(36, fields.hp ?? 20, true);
+  view.setFloat32(40, fields.absorb || 0, true);
+  view.setUint8(44, (fields.flags || 0) & 0xff);
+  view.setUint8(45, (fields.wins || 0) & 0xff);
+  view.setFloat32(46, fields.damageDealt || 0, true);
+  view.setUint8(50, (fields.hitFlags || 0) & 0xff);
   return cryptPacket(buf);
 }
 
-let nextPlayerId = 100;
-// instanceId -> { playerId, mode, opponentId, outbox: Buffer[], lastSeen: number }
-const sessions = new Map();
-let duelQueue = [];
-
-function getOrCreateSession(instanceId) {
-  let s = sessions.get(instanceId);
-  if (!s) {
-    s = {
-      playerId: ++nextPlayerId,
-      instanceId,
-      mode: 0,
-      opponentId: 0,
-      outbox: [],
-      lastSeen: Date.now(),
-    };
-    sessions.set(instanceId, s);
+function concatUint8Arrays(arrays) {
+  let totalLength = 0;
+  for (const arr of arrays) totalLength += arr.length;
+  const result = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const arr of arrays) {
+    result.set(arr, offset);
+    offset += arr.length;
   }
-  s.lastSeen = Date.now();
-  return s;
+  return result;
 }
 
-function pushToSession(targetId, pktBuf) {
-  for (const s of sessions.values()) {
-    if (s.playerId === targetId) {
-      if (s.outbox.length < 128) s.outbox.push(pktBuf);
-      break;
-    }
+export class GameRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.nextPlayerId = 100;
+    this.sessions = new Map();
+    this.duelQueue = [];
   }
-}
 
-function cleanupSession(s) {
-  duelQueue = duelQueue.filter((id) => id !== s.playerId);
-  if (s.mode === 3) {
-    const leavePkt = makePacket({ senderId: s.playerId, type: 7, mode: 3 });
-    for (const other of sessions.values()) {
-      if (other.playerId !== s.playerId && other.mode === 3) {
-        if (other.outbox.length < 128) other.outbox.push(leavePkt);
+  pruneInactive() {
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (now - s.lastSeen > 8000) {
+        this.cleanupSession(s);
       }
     }
-  } else if (s.mode === 2 && s.opponentId) {
-    pushToSession(s.opponentId, makePacket({ senderId: s.playerId, type: 7, mode: 2 }));
-    for (const other of sessions.values()) {
-      if (other.playerId === s.opponentId) other.opponentId = 0;
+  }
+
+  getOrCreateSession(instanceId) {
+    let s = this.sessions.get(instanceId);
+    if (!s) {
+      s = {
+        playerId: ++this.nextPlayerId,
+        instanceId,
+        mode: 0,
+        opponentId: 0,
+        outbox: [],
+        lastSeen: Date.now(),
+      };
+      this.sessions.set(instanceId, s);
+    }
+    s.lastSeen = Date.now();
+    return s;
+  }
+
+  pushToSession(targetId, pktBuf) {
+    for (const s of this.sessions.values()) {
+      if (s.playerId === targetId) {
+        if (s.outbox.length < 128) s.outbox.push(pktBuf);
+        break;
+      }
     }
   }
-  sessions.delete(s.instanceId);
-}
 
-// Очистка неактивных игроков раз в 5 секунд
-setInterval(() => {
-  const now = Date.now();
-  for (const s of sessions.values()) {
-    if (now - s.lastSeen > 8000) {
-      cleanupSession(s);
+  cleanupSession(s) {
+    this.duelQueue = this.duelQueue.filter((id) => id !== s.playerId);
+    if (s.mode === 3) {
+      const leavePkt = makePacket({ senderId: s.playerId, type: 7, mode: 3 });
+      for (const other of this.sessions.values()) {
+        if (other.playerId !== s.playerId && other.mode === 3) {
+          if (other.outbox.length < 128) other.outbox.push(leavePkt);
+        }
+      }
+    } else if (s.mode === 2 && s.opponentId) {
+      this.pushToSession(s.opponentId, makePacket({ senderId: s.playerId, type: 7, mode: 2 }));
+      for (const other of this.sessions.values()) {
+        if (other.playerId === s.opponentId) other.opponentId = 0;
+      }
     }
-  }
-}, 5000);
-
-const server = http.createServer((req, res) => {
-  if (req.method !== "POST" || req.url !== "/sync") {
-    res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("MCPvP Relay Online v3 (HTTPS FastSync)");
-    return;
+    this.sessions.delete(s.instanceId);
   }
 
-  const chunks = [];
-  req.on("data", (c) => chunks.push(c));
-  req.on("end", () => {
-    const body = Buffer.concat(chunks);
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method !== "POST" || url.pathname !== "/sync") {
+      return new Response("MCPvP Relay Online v3 (Cloudflare Edge FastSync)", {
+        status: 200,
+        headers: { "Content-Type": "text/plain" },
+      });
+    }
+
+    this.pruneInactive();
+
+    const rawBuf = await request.arrayBuffer();
+    const body = new Uint8Array(rawBuf);
     let currentSession = null;
 
     for (let off = 0; off + PACKET_SIZE <= body.length; off += PACKET_SIZE) {
       const slice = body.subarray(off, off + PACKET_SIZE);
       const dec = cryptPacket(slice);
-      if (dec.readUInt32LE(0) !== MAGIC_HEADER) continue;
+      const view = new DataView(dec.buffer, dec.byteOffset, dec.byteLength);
 
-      const instanceId = dec.readUInt32LE(8) || 1;
-      const type = dec.readUInt8(12);
-      const mode = dec.readUInt8(13);
+      if (view.getUint32(0, true) !== MAGIC_HEADER) continue;
 
-      const s = getOrCreateSession(instanceId);
+      const instanceId = view.getUint32(8, true) || 1;
+      const type = view.getUint8(12);
+      const mode = view.getUint8(13);
+
+      const s = this.getOrCreateSession(instanceId);
       currentSession = s;
 
-      dec.writeUInt32LE(s.playerId >>> 0, 4);
+      view.setUint32(4, s.playerId >>> 0, true);
       const reEncrypted = cryptPacket(dec);
 
       if (type === 10) {
@@ -132,12 +150,17 @@ const server = http.createServer((req, res) => {
           s.outbox.push(makePacket({ senderId: s.playerId, type: 4, mode: 3, mapId: 16, slot: 0 }));
         } else if (mode === 2) {
           if (s.opponentId) continue;
-          duelQueue = duelQueue.filter((id) => id !== s.playerId && [...sessions.values()].some((x) => x.playerId === id));
-          if (duelQueue.length > 0) {
-            const oppPid = duelQueue.shift();
+          this.duelQueue = this.duelQueue.filter(
+            (id) => id !== s.playerId && [...this.sessions.values()].some((x) => x.playerId === id)
+          );
+          if (this.duelQueue.length > 0) {
+            const oppPid = this.duelQueue.shift();
             let oppSession = null;
-            for (const x of sessions.values()) {
-              if (x.playerId === oppPid) { oppSession = x; break; }
+            for (const x of this.sessions.values()) {
+              if (x.playerId === oppPid) {
+                oppSession = x;
+                break;
+              }
             }
             if (oppSession) {
               const mapId = Math.floor(Math.random() * 15) + 1;
@@ -148,40 +171,46 @@ const server = http.createServer((req, res) => {
               oppSession.outbox.push(makePacket({ senderId: oppSession.playerId, type: 4, mode: 2, mapId, slot: 1 }));
               s.outbox.push(makePacket({ senderId: s.playerId, type: 4, mode: 2, mapId, slot: 0 }));
             } else {
-              duelQueue.push(s.playerId);
+              this.duelQueue.push(s.playerId);
             }
           } else {
-            duelQueue.push(s.playerId);
+            this.duelQueue.push(s.playerId);
           }
         }
       } else if (type === 7) {
-        cleanupSession(s);
+        this.cleanupSession(s);
       } else {
         if (s.mode === 3) {
-          for (const other of sessions.values()) {
+          for (const other of this.sessions.values()) {
             if (other.playerId !== s.playerId && other.mode === 3) {
               if (other.outbox.length < 128) other.outbox.push(reEncrypted);
             }
           }
         } else if (s.mode === 2 && s.opponentId) {
-          pushToSession(s.opponentId, reEncrypted);
+          this.pushToSession(s.opponentId, reEncrypted);
         }
       }
     }
 
-    const outPayload = currentSession && currentSession.outbox.length > 0
-      ? Buffer.concat(currentSession.outbox.splice(0, currentSession.outbox.length))
-      : Buffer.alloc(0);
+    const outPayload =
+      currentSession && currentSession.outbox.length > 0
+        ? concatUint8Arrays(currentSession.outbox.splice(0, currentSession.outbox.length))
+        : new Uint8Array(0);
 
-    res.writeHead(200, {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": outPayload.length,
-      "Connection": "keep-alive",
+    return new Response(outPayload, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(outPayload.length),
+      },
     });
-    res.end(outPayload);
-  });
-});
+  }
+}
 
-server.listen(PORT, () => {
-  console.log(`MCPvP FastSync Server listening on port ${PORT}`);
-});
+export default {
+  async fetch(request, env) {
+    const id = env.GAME_ROOM.idFromName("global-eu-room");
+    const stub = env.GAME_ROOM.get(id);
+    return stub.fetch(request);
+  },
+};
