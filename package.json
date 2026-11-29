@@ -1,11 +1,11 @@
 {
   "name": "mcpvp-relay-server",
   "version": "1.0.0",
-  "main": "server.js",
+  "private": true,
   "scripts": {
-    "start": "node server.js"
+    "deploy": "wrangler deploy"
   },
-  "dependencies": {
-    "ws": "^8.18.0"
+  "devDependencies": {
+    "wrangler": "^3.90.0"
   }
 }
