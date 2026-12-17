@@ -1,80 +1,504 @@
 // ==UserScript==
-// @name         Double Tap Lite Hint
+// @name         Double Tap Smart Image-First Hint v4.2
 // @namespace    http://tampermonkey.net/
-// @version      1.0-lite
-// @description  Простой быстрый подсказчик по двойному клику/тапу (только текст экрана)
+// @version      4.2
+// @description  Проверяет экран на картинки: если их нет — работает в текстовом режиме, если есть — подключает сжатые изображения
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      *
 // ==/UserScript==
 
 (function() {
     'use strict';
 
-    const API_KEY = 'ВСТАВЬ_СЮДА_ПОЛНЫЙ_КЛЮЧ';
-    const MODEL = 'gemini-2.5-flash';
-    const DOUBLE_TAP_MS = 350;
+    const API_KEY = 'AQ.Ab8RN6L2SS_A2S5feeUUfKotCtVOFp6nZ6RwzBS41MsFyz4gqA';
+    const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+    const REQUIRED_TAPS = 2;
+    const DOUBLE_TAP_WINDOW_MS = 350;
     const COOLDOWN_MS = 3500;
-    const DISPLAY_MS = 8000;
-    const MAX_CHARS = 1800;
+    const DISPLAY_MS = 10000;
+    const REOPEN_MS = 2000;
+    const HOLD_TO_COLLAPSE_MS = 450;
+
+    // Настройки текста, картинок и точности
+    const MAX_INPUT_CHARS = 2800;
+    const MAX_OUTPUT_TOKENS = 320;
+    const MAX_IMAGES = 2;
+    const IMG_MAX_SIDE = 900;
+    const IMG_JPEG_QUALITY = 0.65;
+    const MIN_IMG_SIZE_PX = 60;
+
+    const MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+    const STORAGE_KEY = 'tm_gemini_cached_model_v4_2';
 
     let taps = [];
-    let lastRun = 0;
-    let timer = null;
-    let box = null;
+    let lastTriggerAt = 0;
+    let hideTimer = null;
+    let holdTimer = null;
+    let toastEl = null;
 
-    function getBox() {
-        if (!box) {
-            box = document.createElement('div');
-            Object.assign(box.style, {
-                position: 'fixed',
-                right: '10px',
-                bottom: '14px',
-                maxWidth: '75vw',
-                maxHeight: '25vh',
-                overflowY: 'auto',
-                padding: '6px 10px',
-                borderRadius: '8px',
-                background: 'rgba(15, 15, 20, 0.92)',
-                color: '#fff',
-                fontSize: '12px',
-                lineHeight: '1.35',
-                fontFamily: 'system-ui, sans-serif',
-                zIndex: '2147483647',
-                pointerEvents: 'none',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                opacity: '0',
-                transition: 'opacity 120ms ease'
-            });
-            document.documentElement.appendChild(box);
+    let isToastVisible = false;
+    let isLoading = false;
+    let lastSavedAnswer = '';
+    let isCollapsedWithSavedAnswer = false;
+
+    function getStorage(key, fallback = null) {
+        try {
+            if (typeof GM_getValue === 'function') {
+                return GM_getValue(key, fallback);
+            }
+        } catch (_) {}
+        try {
+            const raw = localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : fallback;
+        } catch (_) {
+            return fallback;
         }
-        return box;
     }
 
-    function show(text, ms = DISPLAY_MS) {
-        const el = getBox();
+    function setStorage(key, value) {
+        try {
+            if (typeof GM_setValue === 'function') {
+                GM_setValue(key, value);
+                return;
+            }
+        } catch (_) {}
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch (_) {}
+    }
+
+    function getCachedModel() {
+        const entry = getStorage(STORAGE_KEY, null);
+        if (!entry || !entry.model || !entry.savedAt) return null;
+        if (Date.now() - entry.savedAt > MODEL_CACHE_TTL_MS) return null;
+        return entry.model;
+    }
+
+    function saveCachedModel(model) {
+        setStorage(STORAGE_KEY, { model, savedAt: Date.now() });
+    }
+
+    function clearCachedModel() {
+        setStorage(STORAGE_KEY, null);
+    }
+
+    function getOverlayHost() {
+        const fsEl = document.fullscreenElement ||
+            document.webkitFullscreenElement ||
+            document.mozFullScreenElement ||
+            document.msFullscreenElement;
+
+        if (!fsEl) return document.documentElement;
+        if (fsEl.tagName === 'VIDEO' && fsEl.parentElement) {
+            return fsEl.parentElement;
+        }
+        return fsEl;
+    }
+
+    function applyToastStyles(el) {
+        Object.assign(el.style, {
+            position: 'fixed',
+            right: '10px',
+            bottom: '14px',
+            left: 'auto',
+            width: 'auto',
+            maxWidth: '82vw',
+            maxHeight: '32vh',
+            overflowY: 'auto',
+            display: 'block',
+            padding: '7px 11px',
+            borderRadius: '8px',
+            background: 'rgba(15, 15, 20, 0.94)',
+            color: '#ffffff',
+            fontSize: '12px',
+            lineHeight: '1.35',
+            fontFamily: 'system-ui, -apple-system, sans-serif',
+            zIndex: '2147483647',
+            pointerEvents: 'none',
+            boxShadow: '0 2px 10px rgba(0, 0, 0, 0.45)',
+            transition: 'opacity 120ms ease',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            transform: 'translateZ(0)'
+        });
+    }
+
+    function attachToastToHost() {
+        if (!toastEl) return;
+        const host = getOverlayHost();
+        if (toastEl.parentElement !== host) {
+            try {
+                host.appendChild(toastEl);
+            } catch (_) {
+                document.documentElement.appendChild(toastEl);
+            }
+        }
+        applyToastStyles(toastEl);
+    }
+
+    function getToast() {
+        if (!toastEl) {
+            toastEl = document.createElement('div');
+            toastEl.id = 'tm-quick-hint-toast';
+            toastEl.style.opacity = '0';
+        }
+        attachToastToHost();
+        return toastEl;
+    }
+
+    function hideToast(keepSaved = false) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+        if (toastEl) {
+            toastEl.style.opacity = '0';
+        }
+        isToastVisible = false;
+        if (keepSaved && lastSavedAnswer) {
+            isCollapsedWithSavedAnswer = true;
+        } else if (!keepSaved) {
+            isCollapsedWithSavedAnswer = false;
+        }
+    }
+
+    function showToast(text, duration = DISPLAY_MS, options = {}) {
+        const { saveAsAnswer = false, loading = false } = options;
+        const el = getToast();
         el.textContent = text;
+        el.style.display = 'block';
         el.style.opacity = '1';
-        clearTimeout(timer);
-        if (ms > 0) {
-            timer = setTimeout(() => {
-                el.style.opacity = '0';
-            }, ms);
+        isToastVisible = true;
+        isLoading = loading;
+
+        if (saveAsAnswer && text) {
+            lastSavedAnswer = text;
+            isCollapsedWithSavedAnswer = false;
+        }
+
+        clearTimeout(hideTimer);
+        hideTimer = null;
+        if (duration > 0) {
+            hideTimer = setTimeout(() => {
+                hideToast(false);
+            }, duration);
         }
     }
 
-    function getScreenText() {
-        const raw = document.body ? (document.body.innerText || '') : '';
-        return raw
+    function clearHoldTimer() {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+    }
+
+    ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange'].forEach((evName) => {
+        document.addEventListener(evName, () => {
+            if (toastEl && isToastVisible) {
+                attachToastToHost();
+            }
+        }, true);
+    });
+
+    function cleanUiNoise(str) {
+        return str
+            .replace(/\b(увійти|войти|sign in|log in|меню|cookies?|реєстрація|регистрация|зберегти і перейти далі|зберегти|бали|продолжить|далее|next|submit|отправить)\b/gi, ' ')
             .replace(/[ \t]+/g, ' ')
             .replace(/\n{3,}/g, '\n\n')
-            .trim()
-            .slice(-MAX_CHARS);
+            .trim();
     }
 
-    function askGemini(text) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(MODEL)}:generateContent?key=${encodeURIComponent(API_KEY)}`;
+    function isElementInViewport(el) {
+        if (!el || !(el instanceof Element)) return false;
+        if (el.id === 'tm-quick-hint-toast') return false;
+        const tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return false;
+
+        const style = window.getComputedStyle(el);
+        if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+            return false;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) return false;
+
+        const vw = window.innerWidth || document.documentElement.clientWidth;
+        const vh = window.innerHeight || document.documentElement.clientHeight;
+        return rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw;
+    }
+
+    function collectScreenData(root, chunks, images) {
+        const walker = document.createTreeWalker(
+            root,
+            NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+            null
+        );
+
+        let node;
+        while ((node = walker.nextNode())) {
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                const el = node;
+                if (!isElementInViewport(el)) {
+                    const nextSibling = el.nextSibling;
+                    if (nextSibling) {
+                        walker.currentNode = nextSibling;
+                    }
+                    continue;
+                }
+
+                if (el.tagName === 'IMG') {
+                    const rect = el.getBoundingClientRect();
+                    const hasSrc = Boolean(el.currentSrc || el.src);
+                    if (hasSrc && rect.width >= MIN_IMG_SIZE_PX && rect.height >= MIN_IMG_SIZE_PX) {
+                        images.push({ el, area: rect.width * rect.height });
+                    }
+                }
+
+                if (el.shadowRoot) {
+                    collectScreenData(el.shadowRoot, chunks, images);
+                }
+
+                if (el.tagName === 'IFRAME') {
+                    try {
+                        const doc = el.contentDocument || (el.contentWindow && el.contentWindow.document);
+                        if (doc && doc.body) {
+                            collectScreenData(doc.body, chunks, images);
+                        }
+                    } catch (_) {}
+                }
+            } else if (node.nodeType === Node.TEXT_NODE) {
+                const parentEl = node.parentElement;
+                if (!parentEl || !isElementInViewport(parentEl)) continue;
+                const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+                if (txt.length > 0) {
+                    chunks.push(txt);
+                }
+            }
+        }
+    }
+
+    function compressImgElementToBase64(imgEl) {
+        return new Promise((resolve) => {
+            try {
+                const natW = imgEl.naturalWidth || imgEl.width;
+                const natH = imgEl.naturalHeight || imgEl.height;
+                if (!natW || !natH) return resolve(null);
+
+                let targetW = natW;
+                let targetH = natH;
+                const maxDim = Math.max(natW, natH);
+                if (maxDim > IMG_MAX_SIDE) {
+                    const scale = IMG_MAX_SIDE / maxDim;
+                    targetW = Math.max(1, Math.round(natW * scale));
+                    targetH = Math.max(1, Math.round(natH * scale));
+                }
+
+                const canvas = document.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return resolve(null);
+
+                ctx.drawImage(imgEl, 0, 0, targetW, targetH);
+                const dataUrl = canvas.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
+                const commaIdx = dataUrl.indexOf(',');
+                if (commaIdx === -1) return resolve(null);
+
+                resolve({
+                    mimeType: 'image/jpeg',
+                    data: dataUrl.slice(commaIdx + 1)
+                });
+            } catch (_) {
+                const src = imgEl.currentSrc || imgEl.src;
+                if (!src || typeof GM_xmlhttpRequest !== 'function') return resolve(null);
+
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url: src,
+                    responseType: 'blob',
+                    onload: (res) => {
+                        if (!res.response) return resolve(null);
+                        const reader = new FileReader();
+                        reader.onloadend = () => {
+                            const tmpImg = new Image();
+                            tmpImg.onload = () => {
+                                try {
+                                    const w0 = tmpImg.naturalWidth || tmpImg.width;
+                                    const h0 = tmpImg.naturalHeight || tmpImg.height;
+                                    if (!w0 || !h0) return resolve(null);
+                                    let w = w0;
+                                    let h = h0;
+                                    const m = Math.max(w0, h0);
+                                    if (m > IMG_MAX_SIDE) {
+                                        const s = IMG_MAX_SIDE / m;
+                                        w = Math.max(1, Math.round(w0 * s));
+                                        h = Math.max(1, Math.round(h0 * s));
+                                    }
+                                    const c = document.createElement('canvas');
+                                    c.width = w;
+                                    c.height = h;
+                                    const cctx = c.getContext('2d');
+                                    if (!cctx) return resolve(null);
+                                    cctx.drawImage(tmpImg, 0, 0, w, h);
+                                    const out = c.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
+                                    const idx = out.indexOf(',');
+                                    if (idx === -1) return resolve(null);
+                                    resolve({ mimeType: 'image/jpeg', data: out.slice(idx + 1) });
+                                } catch (_) {
+                                    resolve(null);
+                                }
+                            };
+                            tmpImg.onerror = () => resolve(null);
+                            tmpImg.src = String(reader.result || '');
+                        };
+                        reader.onerror = () => resolve(null);
+                        reader.readAsDataURL(res.response);
+                    },
+                    onerror: () => resolve(null)
+                });
+            }
+        });
+    }
+
+    async function collectPayloadParts() {
+        const chunks = [];
+        const images = [];
+
+        if (document.body) {
+            collectScreenData(document.body, chunks, images);
+        }
+
+        let text = cleanUiNoise(chunks.join('\n'));
+        if (!text && document.body) {
+            text = cleanUiNoise(document.body.innerText || document.body.textContent || '');
+        }
+        if (text.length > MAX_INPUT_CHARS) {
+            text = text.slice(-MAX_INPUT_CHARS);
+        }
+
+        const parts = [];
+        if (text) {
+            parts.push({ text });
+        }
+
+        // Если заметные картинки есть — подключаем их; если нет — остаёмся в обычном текстовом режиме
+        if (images.length > 0 && MAX_IMAGES > 0) {
+            images.sort((a, b) => b.area - a.area);
+            const selected = images.slice(0, MAX_IMAGES);
+            for (const item of selected) {
+                const compressed = await compressImgElementToBase64(item.el);
+                if (compressed && compressed.data) {
+                    parts.push({
+                        inline_data: {
+                            mime_type: compressed.mimeType,
+                            data: compressed.data
+                        }
+                    });
+                }
+            }
+        }
+
+        return parts;
+    }
+
+    function parseError(res) {
+        try {
+            const j = JSON.parse(res.responseText);
+            if (j && j.error && j.error.message) return String(j.error.message).slice(0, 200);
+        } catch (_) {}
+        return (res.responseText || '').replace(/\s+/g, ' ').trim().slice(0, 200) || 'Пустой ответ ошибки';
+    }
+
+    function extractAnswer(data) {
+        const parts = data && data.candidates && data.candidates[0] &&
+            data.candidates[0].content && data.candidates[0].content.parts;
+        if (!Array.isArray(parts)) return '';
+        return parts
+            .map((p) => (p && typeof p.text === 'string' ? p.text : ''))
+            .join('')
+            .trim();
+    }
+
+    function rankEconomyModels(models) {
+        const rawNames = (Array.isArray(models) ? models : [])
+            .filter((m) => Array.isArray(m && m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+            .map((m) => String(m.name || '').replace(/^models\//, ''))
+            .filter(Boolean);
+
+        const textOnly = rawNames.filter((name) =>
+            !/tts|audio|live|embedding|imagen|veo|lyria/i.test(name)
+        );
+        const list = textOnly.length ? textOnly : rawNames;
+
+        list.sort((a, b) => {
+            const score = (s) => {
+                let n = 0;
+                if (/flash/i.test(s)) n += 25;
+                if (/lite/i.test(s)) n += 15;
+                if (/3\.1|3\.0|2\.5|2\.0/.test(s)) n += 10;
+                if (/3\.8/i.test(s)) n -= 50;
+                if (/pro/i.test(s)) n -= 10;
+                if (/preview|exp/i.test(s)) n -= 15;
+                return n;
+            };
+            return score(b) - score(a);
+        });
+
+        return list;
+    }
+
+    function fetchEconomyModels(cb) {
+        const cached = getCachedModel();
+        if (cached) {
+            cb([cached]);
+            return;
+        }
+
+        const url = `${GEMINI_BASE_URL}?key=${encodeURIComponent(API_KEY)}`;
+        GM_xmlhttpRequest({
+            method: 'GET',
+            url,
+            onload: (res) => {
+                if (res.status < 200 || res.status >= 300) {
+                    isLoading = false;
+                    showToast(`ListModels ${res.status}:\n${parseError(res)}`, DISPLAY_MS);
+                    return;
+                }
+                try {
+                    const data = JSON.parse(res.responseText);
+                    const ranked = rankEconomyModels(data && data.models);
+                    if (!ranked.length) {
+                        isLoading = false;
+                        showToast('Подходящих моделей не найдено', DISPLAY_MS);
+                        return;
+                    }
+                    cb(ranked);
+                } catch (_) {
+                    isLoading = false;
+                    showToast('Ошибка чтения списка моделей', DISPLAY_MS);
+                }
+            },
+            onerror: () => {
+                isLoading = false;
+                showToast('Ошибка сети при запросе моделей', DISPLAY_MS);
+            }
+        });
+    }
+
+    function tryModels(contentParts, models, idx, usedCache) {
+        if (idx >= models.length) {
+            if (usedCache) {
+                clearCachedModel();
+                fetchEconomyModels((freshList) => tryModels(contentParts, freshList, 0, false));
+                return;
+            }
+            isLoading = false;
+            showToast('Нет доступных моделей.', DISPLAY_MS);
+            return;
+        }
+
+        const model = models[idx];
+        const url = `${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(API_KEY)}`;
+
         GM_xmlhttpRequest({
             method: 'POST',
             url,
@@ -82,57 +506,40 @@
             data: JSON.stringify({
                 systemInstruction: {
                     parts: [{
-                        text: 'Ответь кратко по тексту с экрана. Формат:\nВ: <вопрос>\nО: <ответ>'
+                        text: 'Отвечай точно и компактно по тексту и картинкам на экране. Внимательно сверяй условие, варианты ответа, знаки и отрицания. Выведи строго в две строки:\nВ: <кратко суть вопроса>\nО: <точный ответ или вариант>'
                     }]
                 },
-                contents: [{ role: 'user', parts: [{ text }] }],
+                contents: [{ role: 'user', parts: contentParts }],
                 generationConfig: {
-                    temperature: 0.1,
-                    maxOutputTokens: 160
+                    temperature: 0,
+                    maxOutputTokens: MAX_OUTPUT_TOKENS
                 }
             }),
             onload: (res) => {
-                if (res.status < 200 || res.status >= 300) {
-                    show(`Ошибка ${res.status}`);
+                if (res.status === 429) {
+                    if (usedCache) clearCachedModel();
+                    isLoading = false;
+                    showToast(`Лимит (429) на ${model}`, DISPLAY_MS);
                     return;
                 }
+
+                if (res.status === 503 || res.status === 404) {
+                    if (usedCache) clearCachedModel();
+                    showToast(`${model} (${res.status})...`, 0, { loading: true });
+                    setTimeout(() => tryModels(contentParts, models, idx + 1, false), 500);
+                    return;
+                }
+
+                if (res.status < 200 || res.status >= 300) {
+                    isLoading = false;
+                    showToast(`Err ${res.status}: ${parseError(res)}`, DISPLAY_MS);
+                    return;
+                }
+
                 try {
                     const data = JSON.parse(res.responseText);
-                    const parts = data?.candidates?.[0]?.content?.parts || [];
-                    const out = parts.map((p) => p.text || '').join('').trim();
-                    show(out || 'Пустой ответ');
-                } catch (_) {
-                    show('Ошибка ответа');
-                }
-            },
-            onerror: () => show('Ошибка сети')
-        });
-    }
-
-    document.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        const now = Date.now();
-        taps = taps.filter((t) => now - t <= DOUBLE_TAP_MS);
-        taps.push(now);
-
-        if (taps.length >= 2) {
-            taps = [];
-            if (now - lastRun < COOLDOWN_MS) return;
-            lastRun = now;
-
-            if (!API_KEY || API_KEY === 'ВСТАВЬ_СЮДА_ПОЛНЫЙ_КЛЮЧ') {
-                show('Впиши API_KEY');
-                return;
-            }
-
-            const text = getScreenText();
-            if (!text) {
-                show('Текст не найден');
-                return;
-            }
-
-            show('...', 0);
-            askGemini(text);
-        }
-    }, true);
-})();
+                    const ans = extractAnswer(data);
+                    isLoading = false;
+                    if (ans) {
+                        saveCachedModel(model);
+                        showToast
