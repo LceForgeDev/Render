@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Double Tap Smart Image-First Hint v4.2
+// @name         Double Tap Smart Image-First Hint v4.6
 // @namespace    http://tampermonkey.net/
-// @version      4.2
-// @description  Проверяет экран на картинки: если их нет — работает в текстовом режиме, если есть — подключает сжатые изображения
+// @version      4.6
+// @description  Собирает видимый вопрос, варианты ответа и картинки с экрана по двойному тапу
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -13,32 +13,39 @@
 (function() {
     'use strict';
 
-    const API_KEY = 'AQ.Ab8RN6L2SS_A2S5feeUUfKotCtVOFp6nZ6RwzBS41MsFyz4gqA';
+    const API_KEY = 'AQ.Ab8RN6IKtvRol8LGODMk';
     const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
+    const USE_SCREEN_CAPTURE = false; // true = кадр экрана через getDisplayMedia, false = сбор видимого экрана из DOM
     const REQUIRED_TAPS = 2;
-    const DOUBLE_TAP_WINDOW_MS = 350;
-    const COOLDOWN_MS = 3500;
+    const DOUBLE_TAP_WINDOW_MS = 400;
+    const COOLDOWN_MS = 2500;
     const DISPLAY_MS = 10000;
     const REOPEN_MS = 2000;
     const HOLD_TO_COLLAPSE_MS = 450;
+    const LOADING_WATCHDOG_MS = 15000;
 
     // Настройки текста, картинок и точности
-    const MAX_INPUT_CHARS = 2800;
+    const MAX_INPUT_CHARS = 3500;
     const MAX_OUTPUT_TOKENS = 320;
-    const MAX_IMAGES = 2;
-    const IMG_MAX_SIDE = 900;
-    const IMG_JPEG_QUALITY = 0.65;
-    const MIN_IMG_SIZE_PX = 60;
+    const MAX_IMAGES = 3;
+    const IMG_MAX_SIDE = 1024;
+    const IMG_JPEG_QUALITY = 0.72;
+    const MIN_IMG_SIZE_PX = 50;
 
     const MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-    const STORAGE_KEY = 'tm_gemini_cached_model_v4_2';
+    const MODEL_STORAGE_KEY = 'tm_gemini_cached_model_v4_6';
+    const API_KEY_STORAGE_KEY = 'tm_gemini_api_key_v1';
 
     let taps = [];
     let lastTriggerAt = 0;
     let hideTimer = null;
     let holdTimer = null;
+    let watchdogTimer = null;
     let toastEl = null;
+
+    let screenStream = null;
+    let screenVideo = null;
 
     let isToastVisible = false;
     let isLoading = false;
@@ -71,19 +78,45 @@
         } catch (_) {}
     }
 
+    function getApiKey() {
+        if (API_KEY && API_KEY !== 'ВСТАВЬ_СЮДА_СВОЙ_КЛЮЧ') {
+            return API_KEY.trim();
+        }
+        let key = getStorage(API_KEY_STORAGE_KEY, '');
+        if (!key) {
+            const entered = window.prompt('Введите Gemini API ключ для скрипта:');
+            if (entered && entered.trim()) {
+                key = entered.trim();
+                setStorage(API_KEY_STORAGE_KEY, key);
+            }
+        }
+        return key;
+    }
+
     function getCachedModel() {
-        const entry = getStorage(STORAGE_KEY, null);
+        const entry = getStorage(MODEL_STORAGE_KEY, null);
         if (!entry || !entry.model || !entry.savedAt) return null;
         if (Date.now() - entry.savedAt > MODEL_CACHE_TTL_MS) return null;
         return entry.model;
     }
 
     function saveCachedModel(model) {
-        setStorage(STORAGE_KEY, { model, savedAt: Date.now() });
+        setStorage(MODEL_STORAGE_KEY, { model, savedAt: Date.now() });
     }
 
     function clearCachedModel() {
-        setStorage(STORAGE_KEY, null);
+        setStorage(MODEL_STORAGE_KEY, null);
+    }
+
+    function setLoadingState(val) {
+        isLoading = val;
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+        if (val) {
+            watchdogTimer = setTimeout(() => {
+                isLoading = false;
+            }, LOADING_WATCHDOG_MS);
+        }
     }
 
     function getOverlayHost() {
@@ -171,7 +204,7 @@
         el.style.display = 'block';
         el.style.opacity = '1';
         isToastVisible = true;
-        isLoading = loading;
+        setLoadingState(loading);
 
         if (saveAsAnswer && text) {
             lastSavedAnswer = text;
@@ -200,12 +233,103 @@
         }, true);
     });
 
-    function cleanUiNoise(str) {
-        return str
-            .replace(/\b(увійти|войти|sign in|log in|меню|cookies?|реєстрація|регистрация|зберегти і перейти далі|зберегти|бали|продолжить|далее|next|submit|отправить)\b/gi, ' ')
+    function drawToCompressedJpeg(source, w0, h0) {
+        if (!w0 || !h0) return null;
+        let w = w0;
+        let h = h0;
+        const maxDim = Math.max(w0, h0);
+        if (maxDim > IMG_MAX_SIDE) {
+            const scale = IMG_MAX_SIDE / maxDim;
+            w = Math.max(1, Math.round(w0 * scale));
+            h = Math.max(1, Math.round(h0 * scale));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+
+        ctx.drawImage(source, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
+        const commaIdx = dataUrl.indexOf(',');
+        if (commaIdx === -1) return null;
+
+        return {
+            mimeType: 'image/jpeg',
+            data: dataUrl.slice(commaIdx + 1)
+        };
+    }
+
+    async function ensureScreenStream() {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+            return null;
+        }
+
+        if (screenStream && screenStream.active) {
+            const track = screenStream.getVideoTracks()[0];
+            if (track && track.readyState === 'live') {
+                return screenStream;
+            }
+        }
+
+        try {
+            screenStream = await navigator.mediaDevices.getDisplayMedia({
+                video: { frameRate: { ideal: 5, max: 15 } },
+                audio: false
+            });
+
+            const track = screenStream.getVideoTracks()[0];
+            if (track) {
+                track.addEventListener('ended', () => {
+                    screenStream = null;
+                    screenVideo = null;
+                });
+            }
+
+            screenVideo = document.createElement('video');
+            screenVideo.muted = true;
+            screenVideo.playsInline = true;
+            screenVideo.srcObject = screenStream;
+            await screenVideo.play();
+            return screenStream;
+        } catch (_) {
+            screenStream = null;
+            screenVideo = null;
+            return null;
+        }
+    }
+
+    async function captureScreenFrameBase64() {
+        if (!USE_SCREEN_CAPTURE) return null;
+        const stream = await ensureScreenStream();
+        if (!stream || !screenVideo) return null;
+
+        await new Promise((r) => setTimeout(r, 80));
+        const w0 = screenVideo.videoWidth;
+        const h0 = screenVideo.videoHeight;
+        if (!w0 || !h0) return null;
+
+        return drawToCompressedJpeg(screenVideo, w0, h0);
+    }
+
+    function normalizeSpaces(str) {
+        return String(str || '')
             .replace(/[ \t]+/g, ' ')
             .replace(/\n{3,}/g, '\n\n')
             .trim();
+    }
+
+    function extractCssBgUrl(style) {
+        if (!style || !style.backgroundImage || style.backgroundImage === 'none') return '';
+        const match = style.backgroundImage.match(/url\(["']?(.*?)["']?\)/i);
+        const url = match && match[1] ? match[1].trim() : '';
+        if (!url || url.startsWith('data:image/svg+xml')) return '';
+        try {
+            return new URL(url, window.location.href).href;
+        } catch (_) {
+            return url;
+        }
     }
 
     function isElementInViewport(el) {
@@ -245,12 +369,28 @@
                     continue;
                 }
 
+                const rect = el.getBoundingClientRect();
+                const area = rect.width * rect.height;
+
                 if (el.tagName === 'IMG') {
-                    const rect = el.getBoundingClientRect();
-                    const hasSrc = Boolean(el.currentSrc || el.src);
-                    if (hasSrc && rect.width >= MIN_IMG_SIZE_PX && rect.height >= MIN_IMG_SIZE_PX) {
-                        images.push({ el, area: rect.width * rect.height });
+                    const src = el.currentSrc || el.src || el.getAttribute('data-src') || '';
+                    if (src && rect.width >= MIN_IMG_SIZE_PX && rect.height >= MIN_IMG_SIZE_PX) {
+                        images.push({ kind: 'img', el, src, area });
                     }
+                } else if (el.tagName === 'CANVAS') {
+                    if (rect.width >= MIN_IMG_SIZE_PX && rect.height >= MIN_IMG_SIZE_PX) {
+                        images.push({ kind: 'canvas', el, src: '', area });
+                    }
+                } else if (rect.width >= MIN_IMG_SIZE_PX && rect.height >= MIN_IMG_SIZE_PX) {
+                    const style = window.getComputedStyle(el);
+                    const bgUrl = extractCssBgUrl(style);
+                    if (bgUrl) {
+                        images.push({ kind: 'bg', el, src: bgUrl, area });
+                    }
+                }
+
+                if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.value === 'string' && el.value.trim()) {
+                    chunks.push(el.value.trim());
                 }
 
                 if (el.shadowRoot) {
@@ -276,90 +416,89 @@
         }
     }
 
-    function compressImgElementToBase64(imgEl) {
+    function fetchUrlAsBase64(url) {
         return new Promise((resolve) => {
-            try {
-                const natW = imgEl.naturalWidth || imgEl.width;
-                const natH = imgEl.naturalHeight || imgEl.height;
-                if (!natW || !natH) return resolve(null);
+            if (!url || typeof GM_xmlhttpRequest !== 'function') return resolve(null);
 
-                let targetW = natW;
-                let targetH = natH;
-                const maxDim = Math.max(natW, natH);
-                if (maxDim > IMG_MAX_SIDE) {
-                    const scale = IMG_MAX_SIDE / maxDim;
-                    targetW = Math.max(1, Math.round(natW * scale));
-                    targetH = Math.max(1, Math.round(natH * scale));
-                }
-
-                const canvas = document.createElement('canvas');
-                canvas.width = targetW;
-                canvas.height = targetH;
-                const ctx = canvas.getContext('2d');
-                if (!ctx) return resolve(null);
-
-                ctx.drawImage(imgEl, 0, 0, targetW, targetH);
-                const dataUrl = canvas.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
-                const commaIdx = dataUrl.indexOf(',');
-                if (commaIdx === -1) return resolve(null);
-
-                resolve({
-                    mimeType: 'image/jpeg',
-                    data: dataUrl.slice(commaIdx + 1)
-                });
-            } catch (_) {
-                const src = imgEl.currentSrc || imgEl.src;
-                if (!src || typeof GM_xmlhttpRequest !== 'function') return resolve(null);
-
-                GM_xmlhttpRequest({
-                    method: 'GET',
-                    url: src,
-                    responseType: 'blob',
-                    onload: (res) => {
-                        if (!res.response) return resolve(null);
-                        const reader = new FileReader();
-                        reader.onloadend = () => {
-                            const tmpImg = new Image();
-                            tmpImg.onload = () => {
-                                try {
-                                    const w0 = tmpImg.naturalWidth || tmpImg.width;
-                                    const h0 = tmpImg.naturalHeight || tmpImg.height;
-                                    if (!w0 || !h0) return resolve(null);
-                                    let w = w0;
-                                    let h = h0;
-                                    const m = Math.max(w0, h0);
-                                    if (m > IMG_MAX_SIDE) {
-                                        const s = IMG_MAX_SIDE / m;
-                                        w = Math.max(1, Math.round(w0 * s));
-                                        h = Math.max(1, Math.round(h0 * s));
-                                    }
-                                    const c = document.createElement('canvas');
-                                    c.width = w;
-                                    c.height = h;
-                                    const cctx = c.getContext('2d');
-                                    if (!cctx) return resolve(null);
-                                    cctx.drawImage(tmpImg, 0, 0, w, h);
-                                    const out = c.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
-                                    const idx = out.indexOf(',');
-                                    if (idx === -1) return resolve(null);
-                                    resolve({ mimeType: 'image/jpeg', data: out.slice(idx + 1) });
-                                } catch (_) {
-                                    resolve(null);
-                                }
-                            };
-                            tmpImg.onerror = () => resolve(null);
-                            tmpImg.src = String(reader.result || '');
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                responseType: 'blob',
+                onload: (res) => {
+                    if (!res.response) return resolve(null);
+                    const reader = new FileReader();
+                    reader.onloadend = () => {
+                        const tmpImg = new Image();
+                        tmpImg.onload = () => {
+                            try {
+                                const out = drawToCompressedJpeg(
+                                    tmpImg,
+                                    tmpImg.naturalWidth || tmpImg.width,
+                                    tmpImg.naturalHeight || tmpImg.height
+                                );
+                                resolve(out);
+                            } catch (_) {
+                                resolve(null);
+                            }
                         };
-                        reader.onerror = () => resolve(null);
-                        reader.readAsDataURL(res.response);
-                    },
-                    onerror: () => resolve(null)
-                });
-            }
+                        tmpImg.onerror = () => resolve(null);
+                        tmpImg.src = String(reader.result || '');
+                    };
+                    reader.onerror = () => resolve(null);
+                    reader.readAsDataURL(res.response);
+                },
+                onerror: () => resolve(null)
+            });
         });
     }
 
+    async function compressImageItemToBase64(item) {
+        if (!item) return null;
+
+        if (item.kind === 'canvas') {
+            try {
+                return drawToCompressedJpeg(item.el, item.el.width, item.el.height);
+            } catch (_) {
+                return null;
+            }
+        }
+
+        if (item.kind === 'img') {
+            try {
+                const natW = item.el.naturalWidth || item.el.width;
+                const natH = item.el.naturalHeight || item.el.height;
+                const direct = drawToCompressedJpeg(item.el, natW, natH);
+                if (direct) return direct;
+            } catch (_) {}
+            return fetchUrlAsBase64(item.src);
+        }
+
+        if (item.kind === 'bg') {
+            return fetchUrlAsBase64(item.src);
+        }
+
+        return null;
+    }
+
     async function collectPayloadParts() {
+        const parts = [];
+        let attachedImages = 0;
+
+        if (USE_SCREEN_CAPTURE) {
+            const screenFrame = await captureScreenFrameBase64();
+            if (screenFrame && screenFrame.data) {
+                parts.push({
+                    inline_data: {
+                        mime_type: screenFrame.mimeType,
+                        data: screenFrame.data
+                    }
+                });
+                attachedImages++;
+                parts.unshift({ text: 'На кадре показан экран с заданием или вопросом. Найди вопрос и варианты ответа и дай точный ответ.' });
+                return { parts, textLen: 88, attachedImages };
+            }
+        }
+
         const chunks = [];
         const images = [];
 
@@ -367,25 +506,31 @@
             collectScreenData(document.body, chunks, images);
         }
 
-        let text = cleanUiNoise(chunks.join('\n'));
-        if (!text && document.body) {
-            text = cleanUiNoise(document.body.innerText || document.body.textContent || '');
+        let text = normalizeSpaces(chunks.join('\n'));
+        if (document.body) {
+            const inner = normalizeSpaces(document.body.innerText || '');
+            if (inner.length > text.length) {
+                text = inner;
+            }
         }
         if (text.length > MAX_INPUT_CHARS) {
-            text = text.slice(-MAX_INPUT_CHARS);
+            text = text.slice(0, MAX_INPUT_CHARS);
         }
 
-        const parts = [];
-        if (text) {
-            parts.push({ text });
-        }
-
-        // Если заметные картинки есть — подключаем их; если нет — остаёмся в обычном текстовом режиме
         if (images.length > 0 && MAX_IMAGES > 0) {
             images.sort((a, b) => b.area - a.area);
-            const selected = images.slice(0, MAX_IMAGES);
+            const seenSrc = new Set();
+            const selected = [];
+            for (const img of images) {
+                const key = img.kind === 'canvas' ? `canvas_${selected.length}` : img.src;
+                if (seenSrc.has(key)) continue;
+                seenSrc.add(key);
+                selected.push(img);
+                if (selected.length >= MAX_IMAGES) break;
+            }
+
             for (const item of selected) {
-                const compressed = await compressImgElementToBase64(item.el);
+                const compressed = await compressImageItemToBase64(item);
                 if (compressed && compressed.data) {
                     parts.push({
                         inline_data: {
@@ -393,11 +538,16 @@
                             data: compressed.data
                         }
                     });
+                    attachedImages++;
                 }
             }
         }
 
-        return parts;
+        if (text) {
+            parts.unshift({ text: `Экран задания:\n${text}` });
+        }
+
+        return { parts, textLen: text.length, attachedImages };
     }
 
     function parseError(res) {
@@ -434,112 +584,4 @@
                 let n = 0;
                 if (/flash/i.test(s)) n += 25;
                 if (/lite/i.test(s)) n += 15;
-                if (/3\.1|3\.0|2\.5|2\.0/.test(s)) n += 10;
-                if (/3\.8/i.test(s)) n -= 50;
-                if (/pro/i.test(s)) n -= 10;
-                if (/preview|exp/i.test(s)) n -= 15;
-                return n;
-            };
-            return score(b) - score(a);
-        });
-
-        return list;
-    }
-
-    function fetchEconomyModels(cb) {
-        const cached = getCachedModel();
-        if (cached) {
-            cb([cached]);
-            return;
-        }
-
-        const url = `${GEMINI_BASE_URL}?key=${encodeURIComponent(API_KEY)}`;
-        GM_xmlhttpRequest({
-            method: 'GET',
-            url,
-            onload: (res) => {
-                if (res.status < 200 || res.status >= 300) {
-                    isLoading = false;
-                    showToast(`ListModels ${res.status}:\n${parseError(res)}`, DISPLAY_MS);
-                    return;
-                }
-                try {
-                    const data = JSON.parse(res.responseText);
-                    const ranked = rankEconomyModels(data && data.models);
-                    if (!ranked.length) {
-                        isLoading = false;
-                        showToast('Подходящих моделей не найдено', DISPLAY_MS);
-                        return;
-                    }
-                    cb(ranked);
-                } catch (_) {
-                    isLoading = false;
-                    showToast('Ошибка чтения списка моделей', DISPLAY_MS);
-                }
-            },
-            onerror: () => {
-                isLoading = false;
-                showToast('Ошибка сети при запросе моделей', DISPLAY_MS);
-            }
-        });
-    }
-
-    function tryModels(contentParts, models, idx, usedCache) {
-        if (idx >= models.length) {
-            if (usedCache) {
-                clearCachedModel();
-                fetchEconomyModels((freshList) => tryModels(contentParts, freshList, 0, false));
-                return;
-            }
-            isLoading = false;
-            showToast('Нет доступных моделей.', DISPLAY_MS);
-            return;
-        }
-
-        const model = models[idx];
-        const url = `${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(API_KEY)}`;
-
-        GM_xmlhttpRequest({
-            method: 'POST',
-            url,
-            headers: { 'Content-Type': 'application/json' },
-            data: JSON.stringify({
-                systemInstruction: {
-                    parts: [{
-                        text: 'Отвечай точно и компактно по тексту и картинкам на экране. Внимательно сверяй условие, варианты ответа, знаки и отрицания. Выведи строго в две строки:\nВ: <кратко суть вопроса>\nО: <точный ответ или вариант>'
-                    }]
-                },
-                contents: [{ role: 'user', parts: contentParts }],
-                generationConfig: {
-                    temperature: 0,
-                    maxOutputTokens: MAX_OUTPUT_TOKENS
-                }
-            }),
-            onload: (res) => {
-                if (res.status === 429) {
-                    if (usedCache) clearCachedModel();
-                    isLoading = false;
-                    showToast(`Лимит (429) на ${model}`, DISPLAY_MS);
-                    return;
-                }
-
-                if (res.status === 503 || res.status === 404) {
-                    if (usedCache) clearCachedModel();
-                    showToast(`${model} (${res.status})...`, 0, { loading: true });
-                    setTimeout(() => tryModels(contentParts, models, idx + 1, false), 500);
-                    return;
-                }
-
-                if (res.status < 200 || res.status >= 300) {
-                    isLoading = false;
-                    showToast(`Err ${res.status}: ${parseError(res)}`, DISPLAY_MS);
-                    return;
-                }
-
-                try {
-                    const data = JSON.parse(res.responseText);
-                    const ans = extractAnswer(data);
-                    isLoading = false;
-                    if (ans) {
-                        saveCachedModel(model);
-                        showToast
+                if (/3\.1|3\.0|2\.5|2\
