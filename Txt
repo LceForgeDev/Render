@@ -1,0 +1,138 @@
+// ==UserScript==
+// @name         Double Tap Lite Hint
+// @namespace    http://tampermonkey.net/
+// @version      1.0-lite
+// @description  Простой быстрый подсказчик по двойному клику/тапу (только текст экрана)
+// @match        *://*/*
+// @grant        GM_xmlhttpRequest
+// @connect      *
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    const API_KEY = 'ВСТАВЬ_СЮДА_ПОЛНЫЙ_КЛЮЧ';
+    const MODEL = 'gemini-2.5-flash';
+    const DOUBLE_TAP_MS = 350;
+    const COOLDOWN_MS = 3500;
+    const DISPLAY_MS = 8000;
+    const MAX_CHARS = 1800;
+
+    let taps = [];
+    let lastRun = 0;
+    let timer = null;
+    let box = null;
+
+    function getBox() {
+        if (!box) {
+            box = document.createElement('div');
+            Object.assign(box.style, {
+                position: 'fixed',
+                right: '10px',
+                bottom: '14px',
+                maxWidth: '75vw',
+                maxHeight: '25vh',
+                overflowY: 'auto',
+                padding: '6px 10px',
+                borderRadius: '8px',
+                background: 'rgba(15, 15, 20, 0.92)',
+                color: '#fff',
+                fontSize: '12px',
+                lineHeight: '1.35',
+                fontFamily: 'system-ui, sans-serif',
+                zIndex: '2147483647',
+                pointerEvents: 'none',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                opacity: '0',
+                transition: 'opacity 120ms ease'
+            });
+            document.documentElement.appendChild(box);
+        }
+        return box;
+    }
+
+    function show(text, ms = DISPLAY_MS) {
+        const el = getBox();
+        el.textContent = text;
+        el.style.opacity = '1';
+        clearTimeout(timer);
+        if (ms > 0) {
+            timer = setTimeout(() => {
+                el.style.opacity = '0';
+            }, ms);
+        }
+    }
+
+    function getScreenText() {
+        const raw = document.body ? (document.body.innerText || '') : '';
+        return raw
+            .replace(/[ \t]+/g, ' ')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim()
+            .slice(-MAX_CHARS);
+    }
+
+    function askGemini(text) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(MODEL)}:generateContent?key=${encodeURIComponent(API_KEY)}`;
+        GM_xmlhttpRequest({
+            method: 'POST',
+            url,
+            headers: { 'Content-Type': 'application/json' },
+            data: JSON.stringify({
+                systemInstruction: {
+                    parts: [{
+                        text: 'Ответь кратко по тексту с экрана. Формат:\nВ: <вопрос>\nО: <ответ>'
+                    }]
+                },
+                contents: [{ role: 'user', parts: [{ text }] }],
+                generationConfig: {
+                    temperature: 0.1,
+                    maxOutputTokens: 160
+                }
+            }),
+            onload: (res) => {
+                if (res.status < 200 || res.status >= 300) {
+                    show(`Ошибка ${res.status}`);
+                    return;
+                }
+                try {
+                    const data = JSON.parse(res.responseText);
+                    const parts = data?.candidates?.[0]?.content?.parts || [];
+                    const out = parts.map((p) => p.text || '').join('').trim();
+                    show(out || 'Пустой ответ');
+                } catch (_) {
+                    show('Ошибка ответа');
+                }
+            },
+            onerror: () => show('Ошибка сети')
+        });
+    }
+
+    document.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        const now = Date.now();
+        taps = taps.filter((t) => now - t <= DOUBLE_TAP_MS);
+        taps.push(now);
+
+        if (taps.length >= 2) {
+            taps = [];
+            if (now - lastRun < COOLDOWN_MS) return;
+            lastRun = now;
+
+            if (!API_KEY || API_KEY === 'ВСТАВЬ_СЮДА_ПОЛНЫЙ_КЛЮЧ') {
+                show('Впиши API_KEY');
+                return;
+            }
+
+            const text = getScreenText();
+            if (!text) {
+                show('Текст не найден');
+                return;
+            }
+
+            show('...', 0);
+            askGemini(text);
+        }
+    }, true);
+})();
